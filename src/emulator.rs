@@ -292,7 +292,7 @@ fn is_andro_artifact(name: &str) -> bool {
 
 /// POSIX single-quote a string for a device-side `/system/bin/sh` command line.
 /// Wraps in `'…'` and renders any embedded `'` as `'\''`.
-fn sh_single_quote(s: &str) -> String {
+pub fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 

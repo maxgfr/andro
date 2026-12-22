@@ -281,7 +281,7 @@ pub fn screenshot(cfg: &Config, out: Option<&Path>) -> Result<()> {
 pub fn clear(cfg: &Config, pkg: &str) -> Result<()> {
     let s = sdk(cfg);
     let out = s
-        .adb_capture(&["shell", "pm", "clear", pkg])
+        .adb_capture(&["shell", "pm", "clear", &emulator::sh_single_quote(pkg)])
         .with_context(|| format!("failed to clear {pkg}"))?;
     if !out.contains("Success") {
         bail!("pm clear failed for {pkg}: {out}");
@@ -335,7 +335,7 @@ pub fn open(cfg: &Config, url: &str, pkg: Option<&str>) -> Result<()> {
 pub fn applog(cfg: &Config, pkg: &str, clear: bool, crash: bool) -> Result<()> {
     let s = sdk(cfg);
     let pid = s
-        .adb_capture(&["shell", "pidof", pkg])
+        .adb_capture(&["shell", "pidof", &emulator::sh_single_quote(pkg)])
         .unwrap_or_default()
         .split_whitespace()
         .next()
@@ -460,9 +460,11 @@ pub fn record(cfg: &Config, out: Option<&Path>, time_secs: u32) -> Result<()> {
 pub fn test(cfg: &Config, pkg: &str, runner: Option<&str>, class: Option<&str>) -> Result<()> {
     let s = sdk(cfg);
     let runner = runner.unwrap_or("androidx.test.runner.AndroidJUnitRunner");
-    let target = format!("{pkg}/{runner}");
+    // Quoted for the device shell: it would expand `$Inner` in `Outer$Inner`.
+    let target = emulator::sh_single_quote(&format!("{pkg}/{runner}"));
+    let class = class.map(emulator::sh_single_quote);
     let mut args = vec!["shell", "am", "instrument", "-w"];
-    if let Some(c) = class {
+    if let Some(c) = &class {
         args.push("-e");
         args.push("class");
         args.push(c);
@@ -499,9 +501,11 @@ fn launch_app(s: &Sdk, cfg: &Config, pkg: &str) -> Result<()> {
             "--brief",
             "-c",
             cat,
-            pkg,
+            &emulator::sh_single_quote(pkg),
         ]);
         if let Some(component) = emulator::parse_resolved_activity(&resolved, pkg) {
+            // Quoted: an activity can be a nested class (`.Main$Tv`).
+            let component = emulator::sh_single_quote(&component);
             let (ok, out) = s.adb_output(&["shell", "am", "start", "-n", &component]);
             if ok && !out.contains("Error:") {
                 return Ok(());

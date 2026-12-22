@@ -97,6 +97,100 @@ fn status_exits_3_when_not_running() {
     );
 }
 
+/// Run andro against a stand-in adb that treats `shell` as the real one does:
+/// the arguments are joined with spaces and the line goes to a shell. The
+/// device tools print what they received, one argument per line.
+#[cfg(unix)]
+fn device_args(name: &str, args: &[&str]) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::env::temp_dir().join(format!("andro-device-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let tools = home.join("sdk/platform-tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let log = home.join("received");
+    let adb = tools.join("adb");
+    let script = format!(
+        r#"#!/bin/sh
+[ "$1" = shell ] || exit 0
+shift
+exec /bin/sh -c 'tool() {{ printf "%s\n" "$@" >> "{log}"; echo Success; }}
+am() {{ tool am "$@"; }}; pm() {{ tool pm "$@"; }}; pidof() {{ tool pidof "$@"; }}
+'"$*"
+"#,
+        log = log.display()
+    );
+    std::fs::write(&adb, script).unwrap();
+    std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = Command::new(BIN)
+        .arg("--home")
+        .arg(&home)
+        .args(args)
+        .output()
+        .expect("run andro");
+    let received = std::fs::read_to_string(&log).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&home);
+    received.lines().map(str::to_string).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn open_hands_the_url_to_the_device_untouched() {
+    for (i, url) in [
+        "myapp://x?a=1&b=2 c",
+        r#"myapp://x?q="two words"&price=$5&cmd=$(id)`id`"#,
+        r"myapp://it's;a|b<c>d*\n#frag",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(
+            device_args(&format!("open{i}"), &["open", url]),
+            ["am", "start", "-a", "android.intent.action.VIEW", "-d", url]
+        );
+    }
+}
+
+/// `Outer$Inner` is how a nested class is named: the device shell expanded
+/// `$Inner` to nothing and the whole outer class ran, or none at all.
+#[cfg(unix)]
+#[test]
+fn test_keeps_nested_class_names() {
+    assert_eq!(
+        device_args(
+            "test",
+            &[
+                "test",
+                "com.x.test",
+                "--class",
+                "com.x.LoginTest$WhenOffline"
+            ]
+        ),
+        [
+            "am",
+            "instrument",
+            "-w",
+            "-e",
+            "class",
+            "com.x.LoginTest$WhenOffline",
+            "com.x.test/androidx.test.runner.AndroidJUnitRunner"
+        ]
+    );
+}
+
+/// A package name reaches the device as one word, never as a command.
+#[cfg(unix)]
+#[test]
+fn package_names_are_one_word_on_the_device() {
+    assert_eq!(
+        device_args("clear", &["clear", "com.x;echo $HOME"]),
+        ["pm", "clear", "com.x;echo $HOME"]
+    );
+    assert_eq!(
+        device_args("applog", &["applog", "com.x;echo $HOME"])[..2],
+        ["pidof", "com.x;echo $HOME"]
+    );
+}
+
 /// `wait --timeout N` must give up after N seconds. It used to call
 /// `adb wait-for-device`, which blocks forever when no device is attached, so
 /// the timeout never fired and `up` hung on a crashed emulator.
