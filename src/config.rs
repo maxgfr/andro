@@ -84,7 +84,8 @@ pub struct FileDefaults {
     pub memory: Option<u32>,
 }
 
-/// Parse a simple `key = value` config (with `#` comments and optional quotes).
+/// Parse a simple `key = value` config (with `#` comments, also after a value,
+/// and optional quotes).
 pub fn parse_config(text: &str) -> FileDefaults {
     let mut d = FileDefaults::default();
     for line in text.lines() {
@@ -95,7 +96,7 @@ pub fn parse_config(text: &str) -> FileDefaults {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        let v = v.trim().trim_matches('"').trim();
+        let v = config_scalar(v);
         match k.trim() {
             "api" => d.api = v.parse().ok(),
             "profile" => d.profile = Some(v.to_string()),
@@ -109,6 +110,23 @@ pub fn parse_config(text: &str) -> FileDefaults {
         }
     }
     d
+}
+
+/// The value of a `key = value` line without its quotes or trailing comment. A
+/// `#` inside quotes belongs to the value.
+fn config_scalar(raw: &str) -> &str {
+    let raw = raw.trim();
+    for quote in ['"', '\''] {
+        if let Some((value, _)) = raw.strip_prefix(quote).and_then(|r| r.split_once(quote)) {
+            return value.trim();
+        }
+    }
+    raw.split('#')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_matches('"')
+        .trim()
 }
 
 fn parse_bool(v: &str) -> Option<bool> {
@@ -207,6 +225,20 @@ mod tests {
         assert_eq!(d.no_window, Some(false));
         assert_eq!(d.cores, Some(6));
         assert_eq!(d.memory, Some(4096));
+    }
+
+    #[test]
+    fn parse_config_drops_a_comment_after_the_value() {
+        let d = parse_config(
+            "profile  = \"tv\"      # phone | tv\napi = 34 # Android 14\n\
+             snapshot = false     # = --snapshot/--fast\ndevice = \"a#b\" # c\n\
+             cores = 6# four is enough\n",
+        );
+        assert_eq!(d.profile.as_deref(), Some("tv"));
+        assert_eq!(d.api, Some(34));
+        assert_eq!(d.snapshot, Some(false));
+        assert_eq!(d.device.as_deref(), Some("a#b"));
+        assert_eq!(d.cores, Some(6));
     }
 
     #[test]
