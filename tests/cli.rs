@@ -8,13 +8,44 @@ use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_andro");
 
+/// The names in the `Commands:` table of `--help`. Looking for a name anywhere in
+/// the text proves nothing: "install" is also in the description of `run`.
+fn listed_commands(help: &str) -> Vec<&str> {
+    help.lines()
+        .skip_while(|l| *l != "Commands:")
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        // Two spaces, then the name; a wrapped description is indented further.
+        .filter_map(|l| l.strip_prefix("  "))
+        .filter(|l| !l.starts_with(' '))
+        .filter_map(|l| l.split_whitespace().next())
+        .collect()
+}
+
+#[test]
+fn listed_commands_misses_a_removed_row() {
+    let out = Command::new(BIN).arg("--help").output().expect("run andro");
+    let help = String::from_utf8_lossy(&out.stdout);
+    let cut: Vec<&str> = help
+        .lines()
+        .filter(|l| !l.starts_with("  install "))
+        .collect();
+    let cut = cut.join("\n");
+    assert!(cut.contains("install"), "the word is still in other rows");
+    assert!(listed_commands(&help).contains(&"install"));
+    assert!(!listed_commands(&cut).contains(&"install"));
+}
+
 #[test]
 fn help_lists_core_commands() {
     let out = Command::new(BIN).arg("--help").output().expect("run andro");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     for cmd in ["run", "up", "clean", "status", "doctor", "logcat"] {
-        assert!(stdout.contains(cmd), "help missing `{cmd}`");
+        assert!(
+            listed_commands(&stdout).contains(&cmd),
+            "help missing `{cmd}`"
+        );
     }
     assert!(stdout.contains("--tv"), "help missing --tv flag");
 }
@@ -25,7 +56,10 @@ fn help_lists_new_subcommands() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     for cmd in ["install", "launch", "uninstall", "shell"] {
-        assert!(stdout.contains(cmd), "help missing `{cmd}`");
+        assert!(
+            listed_commands(&stdout).contains(&cmd),
+            "help missing `{cmd}`"
+        );
     }
 }
 
@@ -48,7 +82,10 @@ fn help_lists_lifecycle_and_util_commands() {
         "wait",
         "completions",
     ] {
-        assert!(stdout.contains(cmd), "help missing `{cmd}`");
+        assert!(
+            listed_commands(&stdout).contains(&cmd),
+            "help missing `{cmd}`"
+        );
     }
 }
 
