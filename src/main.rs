@@ -171,14 +171,14 @@ enum Command {
     Up,
     /// Block until the running emulator is ready (scriptable barrier)
     Wait {
-        /// Timeout in seconds (default 300)
+        /// Timeout in seconds for the whole wait (default 300)
         #[arg(long)]
         timeout: Option<u64>,
         /// Stop at sys.boot_completed (skip the PackageManager-ready wait)
         #[arg(long = "boot-only")]
         boot_only: bool,
     },
-    /// Show emulator status (exit 0 booted / 2 running / 3 not running)
+    /// Show emulator status (exit 0 booted / 2 running / 3 not running / 1 unknown)
     Status {
         /// Emit a JSON object
         #[arg(long)]
@@ -192,7 +192,7 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// Reclaim temp/cache/logs (safe); --reset/--images/--deep need --yes
+    /// Reclaim temp/cache/logs (safe); --reset/--images/--deep/--legacy need --yes
     Autoclean {
         /// Show what would be freed, delete nothing
         #[arg(long)]

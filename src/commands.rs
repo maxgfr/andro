@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use crate::config::Config;
 use crate::emulator;
 use crate::emulator::InstallInput;
-use crate::provision;
+use crate::provision::{self, EmulatorState};
 use crate::sdk::{Profile, Sdk};
 
 fn sdk(cfg: &Config) -> Sdk {
@@ -516,10 +516,17 @@ fn launch_app(s: &Sdk, cfg: &Config, pkg: &str) -> Result<()> {
 }
 
 /// `andro status` — exits 0 (booted) / 2 (running, not booted) / 3 (not running)
-/// so scripts can branch; `--json` prints a flat object.
+/// so scripts can branch; `--json` prints a flat object. Exits 1 when adb does
+/// not answer: that is not "not running".
 pub fn status(cfg: &Config, json: bool) -> Result<()> {
     let s = sdk(cfg);
-    let running = provision::is_running(&s);
+    let running = match provision::emulator_state(&s) {
+        EmulatorState::Stopped => false,
+        EmulatorState::Online | EmulatorState::Unreachable(_) => true,
+        EmulatorState::Unknown(why) => {
+            bail!("could not tell whether the emulator is running ({why})")
+        }
+    };
     let booted = running && provision::is_booted(&s);
     // Which AVD is actually up — not necessarily the one this profile asks for.
     let running_avd = if running {
@@ -567,25 +574,32 @@ pub fn status(cfg: &Config, json: bool) -> Result<()> {
 /// time if it hasn't, and fail loudly rather than lie.
 pub fn stop(cfg: &Config) -> Result<()> {
     let s = sdk(cfg);
-    if !provision::is_running(&s) {
+    if stop_emulator(&s)? {
+        println!("⏹  emulator stopped");
+    } else {
         println!("emulator not running");
-        return Ok(());
     }
-    kill_emulator(&s)?;
-    println!("⏹  emulator stopped");
     Ok(())
 }
 
 /// How long a single `emu kill` gets to actually detach the device.
 const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Kill the running emulator and wait for it to actually detach, asking a second
-/// time if the first request was ignored. Errors if it is still there after that.
-fn kill_emulator(s: &Sdk) -> Result<()> {
+/// Stop the emulator and wait until it is really gone, asking a second time if
+/// the first request was ignored. False when none was running. Errors when it is
+/// still there after that, or when adb cannot tell.
+fn stop_emulator(s: &Sdk) -> Result<bool> {
+    match provision::emulator_state(s) {
+        EmulatorState::Stopped => return Ok(false),
+        EmulatorState::Unknown(why) => {
+            bail!("could not tell whether the emulator is running ({why})")
+        }
+        EmulatorState::Online | EmulatorState::Unreachable(_) => {}
+    }
     for attempt in 0..2 {
         let _ = s.adb_try(&["emu", "kill"]);
-        if wait_until_gone(s, STOP_TIMEOUT) {
-            return Ok(());
+        if wait_until_gone(s, STOP_TIMEOUT)? {
+            return Ok(true);
         }
         if attempt == 0 {
             eprintln!("… emulator still attached, asking again");
@@ -594,15 +608,25 @@ fn kill_emulator(s: &Sdk) -> Result<()> {
     bail!("emulator did not stop — run `andro status`, then try again");
 }
 
-/// Poll until no emulator is attached any more. True if it went away in time.
-fn wait_until_gone(s: &Sdk, timeout: Duration) -> bool {
+/// Poll until the emulator is known to be gone. True if it went away in time. An
+/// adb that stops answering proves nothing: after a few tries, that is an error.
+fn wait_until_gone(s: &Sdk, timeout: Duration) -> Result<bool> {
+    const SILENT_POLLS: u32 = 3;
     let start = std::time::Instant::now();
+    let mut silent = 0;
     loop {
-        if !provision::is_running(s) {
-            return true;
+        match provision::emulator_state(s) {
+            EmulatorState::Stopped => return Ok(true),
+            EmulatorState::Unknown(why) => {
+                silent += 1;
+                if silent == SILENT_POLLS {
+                    bail!("could not confirm that the emulator stopped ({why})");
+                }
+            }
+            EmulatorState::Online | EmulatorState::Unreachable(_) => silent = 0,
         }
         if start.elapsed() > timeout {
-            return false;
+            return Ok(false);
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -625,17 +649,47 @@ pub fn clean(cfg: &Config, yes: bool) -> Result<()> {
         return Ok(());
     }
     let s = sdk(cfg);
+    // Removing a link would leave everything behind it and still say "removed".
+    // Rebuilt from its parts: a trailing slash makes the system follow the link.
+    if s.home().components().collect::<PathBuf>().is_symlink() {
+        bail!(
+            "{} is a symlink, and andro deletes nothing through one — remove {} yourself",
+            cfg.home.display(),
+            fs::canonicalize(&cfg.home).map_or_else(|_| "it".into(), |p| p.display().to_string())
+        );
+    }
+    require_andro_home(&s)?;
     // These target andro's dedicated adb port, not the user's global 5037 server.
     // Confirm the emulator is really gone before deleting the tree: unlinking it
     // under a live emulator leaves a process running with no adb left to kill it.
-    if provision::is_running(&s) {
-        kill_emulator(&s)?;
-    }
+    stop_emulator(&s).with_context(|| {
+        format!(
+            "nothing was removed — once no emulator runs, you can also delete {} yourself",
+            cfg.home.display()
+        )
+    })?;
     let _ = s.adb_try(&["kill-server"]);
     fs::remove_dir_all(&cfg.home)
         .with_context(|| format!("failed to remove {}", cfg.home.display()))?;
     println!("🗑  removed {} — nothing left behind", cfg.home.display());
     Ok(())
+}
+
+/// Refuse a `--home` that andro never set up: `clean` would delete all of it, and
+/// `autoclean` its `tmp`, which may well be someone else's.
+fn require_andro_home(s: &Sdk) -> Result<()> {
+    let set_up = ["sdk", "avd", "jdk", "home/.android"]
+        .iter()
+        .any(|d| s.home().join(d).is_dir());
+    let foreign = foreign_entries(s)?;
+    if set_up || foreign.iter().all(|n| n == "config.toml") {
+        return Ok(());
+    }
+    bail!(
+        "{} does not look like an andro home (it holds {}) — nothing was removed",
+        s.home().display(),
+        foreign.join(", ")
+    )
 }
 
 /// Options for `andro autoclean`.
@@ -658,40 +712,46 @@ pub fn autoclean(cfg: &Config, opts: &AutocleanOpts) -> Result<()> {
         return Ok(());
     }
     let s = sdk(cfg);
-    if provision::is_running(&s) {
-        bail!("emulator is running — run `andro stop` first, then `andro autoclean`");
+    require_andro_home(&s)?;
+    // Asking adb starts its server, which writes its key and its log. A preview
+    // writes nothing, so it only looks for a process that holds an AVD.
+    if opts.dry_run {
+        if let Some(pid) = provision::avd_holder(&s) {
+            bail!("emulator is running (process {pid}) — run `andro stop` first");
+        }
+    } else {
+        provision::require_stopped(&s)
+            .context("nothing was removed — run `andro stop` first, then `andro autoclean`")?;
     }
     let reset = opts.reset || opts.deep;
     let images = opts.images || opts.deep;
     let dry = opts.dry_run;
-    let verb = if dry { "would remove" } else { "removed" };
+    let mut sweep = Sweep {
+        dry,
+        failed: Vec::new(),
+    };
     let mut freed: u64 = 0;
 
     println!("SAFE (regenerates, no re-download):");
-    freed += reclaim(&s.tmp_dir(), "tmp/", dry, verb);
-    freed += reclaim(&cfg.home.join(".extract"), ".extract (legacy)", dry, verb);
-    freed += reclaim(&s.android_home().join("cache"), ".android/cache", dry, verb);
+    freed += sweep.reclaim(&s, &s.tmp_dir(), "tmp/");
+    freed += sweep.reclaim(&s, &s.home().join(".extract"), ".extract (legacy)");
+    freed += sweep.reclaim(&s, &s.android_home().join("cache"), ".android/cache");
     for f in [
         "emu-update-last-check.ini",
         "emu-last-feature-flags.protobuf",
         "userid",
     ] {
-        freed += reclaim(
-            &s.android_home().join(f),
-            &format!(".android/{f}"),
-            dry,
-            verb,
-        );
+        freed += sweep.reclaim(&s, &s.android_home().join(f), &format!(".android/{f}"));
     }
     if let Ok(rd) = fs::read_dir(s.android_home()) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.starts_with("modem-nv-ram") {
-                freed += reclaim(&e.path(), &format!(".android/{name}"), dry, verb);
+                freed += sweep.reclaim(&s, &e.path(), &format!(".android/{name}"));
             }
         }
     }
-    freed += reclaim(&s.home().join("emulator.log"), "emulator.log", dry, verb);
+    freed += sweep.reclaim(&s, &s.home().join("emulator.log"), "emulator.log");
     for avd in avd_dirs(&s) {
         let name = avd
             .file_name()
@@ -705,7 +765,7 @@ pub fn autoclean(cfg: &Config, opts: &AutocleanOpts) -> Result<()> {
             "cache.img",
             "cache.img.qcow2",
         ] {
-            freed += reclaim(&avd.join(f), &format!("avd/{name}/{f}"), dry, verb);
+            freed += sweep.reclaim(&s, &avd.join(f), &format!("avd/{name}/{f}"));
         }
     }
     println!("  {:─<54}", "");
@@ -724,30 +784,29 @@ pub fn autoclean(cfg: &Config, opts: &AutocleanOpts) -> Result<()> {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned();
-                    deep_freed += reclaim(
+                    deep_freed += sweep.reclaim(
+                        &s,
                         &avd.join("userdata-qemu.img.qcow2"),
                         &format!(
                             "avd/{name}/userdata-qemu.img.qcow2 (FACTORY RESET, no re-download)"
                         ),
-                        dry,
-                        verb,
                     );
-                    deep_freed += reclaim(
-                        &avd.join("snapshots"),
-                        &format!("avd/{name}/snapshots"),
-                        dry,
-                        verb,
-                    );
+                    deep_freed +=
+                        sweep.reclaim(&s, &avd.join("snapshots"), &format!("avd/{name}/snapshots"));
                 }
             }
             if images {
-                for img in stale_images(&s) {
-                    deep_freed += reclaim(
-                        &s.sdk_root().join(&img),
-                        &format!("sdk/{img} (STALE IMAGE, re-download on next use)"),
-                        dry,
-                        verb,
-                    );
+                match stale_images(&s) {
+                    Ok(stale) => {
+                        for img in stale {
+                            deep_freed += sweep.reclaim(
+                                &s,
+                                &s.sdk_root().join(&img),
+                                &format!("sdk/{img} (STALE IMAGE, re-download on next use)"),
+                            );
+                        }
+                    }
+                    Err(e) => sweep.fail(format!("no system image was pruned: {e:#}")),
                 }
             }
             println!("  {:─<54}", "");
@@ -757,7 +816,13 @@ pub fn autoclean(cfg: &Config, opts: &AutocleanOpts) -> Result<()> {
     }
 
     if opts.legacy {
-        freed += clean_legacy_android(dry, verb)?;
+        if opts.yes || dry {
+            freed += clean_legacy_android(&mut sweep)?;
+        } else {
+            println!(
+                "\n--legacy needs --yes (or --dry-run to preview) — ~/.android was not touched."
+            );
+        }
     }
 
     println!(
@@ -765,25 +830,52 @@ pub fn autoclean(cfg: &Config, opts: &AutocleanOpts) -> Result<()> {
         if dry { "would free" } else { "freed" },
         emulator::human_bytes(freed)
     );
-    list_skipped_user_files(&s);
+    list_skipped_user_files(&s)?;
+    if !sweep.failed.is_empty() {
+        bail!("autoclean is incomplete:\n  {}", sweep.failed.join("\n  "));
+    }
     Ok(())
 }
 
-/// Print size, optionally delete (file or dir), return bytes accounted for.
-fn reclaim(p: &Path, label: &str, dry_run: bool, verb: &str) -> u64 {
-    if !p.exists() {
-        return 0;
+/// One `autoclean` pass: removes entries, or only names them in a dry run, and
+/// remembers what could not be removed.
+struct Sweep {
+    dry: bool,
+    failed: Vec<String>,
+}
+
+impl Sweep {
+    fn fail(&mut self, why: String) {
+        println!("  ⚠️  {why}");
+        self.failed.push(why);
     }
-    let sz = path_size(p);
-    println!("  {label:<48} {:>10}   {verb}", emulator::human_bytes(sz));
-    if !dry_run {
-        if p.is_dir() {
-            let _ = fs::remove_dir_all(p);
-        } else {
-            let _ = fs::remove_file(p);
+
+    /// Reclaim an entry of the andro home. One reached through a symlink is
+    /// somewhere else, whatever its path says: it stays.
+    fn reclaim(&mut self, s: &Sdk, p: &Path, label: &str) -> u64 {
+        if p.exists() && !s.owns(p) {
+            println!("  {label:<48} left alone (behind a symlink)");
+            return 0;
         }
+        self.remove(p, label)
     }
-    sz
+
+    /// Print the size, delete (file or dir) unless dry, return the bytes freed.
+    fn remove(&mut self, p: &Path, label: &str) -> u64 {
+        if !p.exists() {
+            return 0;
+        }
+        let sz = path_size(p);
+        if !self.dry
+            && let Err(e) = provision::remove_entry(p)
+        {
+            self.fail(format!("{label}: {e:#}"));
+            return 0;
+        }
+        let verb = if self.dry { "would remove" } else { "removed" };
+        println!("  {label:<48} {:>10}   {verb}", emulator::human_bytes(sz));
+        sz
+    }
 }
 
 /// Recursive on-disk size of a file or directory (follows no symlinks).
@@ -800,7 +892,8 @@ fn path_size(p: &Path) -> u64 {
     }
 }
 
-/// The `<name>.avd` directories under `~/.andro/avd`.
+/// The `<name>.avd` directories under `~/.andro/avd`, symlinked ones included:
+/// what they reference counts, though nothing in them is deleted.
 fn avd_dirs(s: &Sdk) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(rd) = fs::read_dir(s.avd_home()) {
@@ -815,7 +908,8 @@ fn avd_dirs(s: &Sdk) -> Vec<PathBuf> {
 }
 
 /// Installed system images not referenced by any AVD's `config.ini` — prunable.
-fn stale_images(s: &Sdk) -> Vec<String> {
+/// An AVD whose image cannot be read may use any of them, so that is an error.
+fn stale_images(s: &Sdk) -> Result<Vec<String>> {
     let root = s.sdk_root().join("system-images");
     let mut installed = Vec::new();
     // structure: system-images/<api>/<tag>/<abi>/
@@ -828,12 +922,15 @@ fn stale_images(s: &Sdk) -> Vec<String> {
             }
         }
     }
-    let referenced: Vec<String> = avd_dirs(s)
-        .iter()
-        .filter_map(|avd| fs::read_to_string(avd.join("config.ini")).ok())
-        .filter_map(|ini| emulator::parse_image_sysdir(&ini))
-        .collect();
-    emulator::unreferenced_images(&installed, &referenced)
+    let sdk_root = format!("{}/", s.sdk_root().display());
+    let mut referenced = Vec::new();
+    for avd in avd_dirs(s) {
+        let ini = fs::read_to_string(avd.join("config.ini")).unwrap_or_default();
+        let image = emulator::parse_image_sysdir(&ini)
+            .with_context(|| format!("{} does not say which one it uses", avd.display()))?;
+        referenced.push(image.strip_prefix(&sdk_root).unwrap_or(&image).to_string());
+    }
+    Ok(emulator::unreferenced_images(&installed, &referenced))
 }
 
 fn read_subdirs(dir: &Path) -> Vec<PathBuf> {
@@ -847,63 +944,87 @@ fn read_subdirs(dir: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// List home-root entries that aren't andro-managed (e.g. stray screenshots) so
-/// the user sees they were protected, never deleted.
-fn list_skipped_user_files(s: &Sdk) {
-    const ANDRO: [&str; 7] = [
+/// Home-root entries that andro did not create (e.g. stray screenshots), sorted.
+fn foreign_entries(s: &Sdk) -> Result<Vec<String>> {
+    const ANDRO: [&str; 8] = [
         "sdk",
         "avd",
         "jdk",
         "home",
         "tmp",
+        ".extract",
         "emulator.log",
         "bundletool.jar",
     ];
-    let mut skipped = Vec::new();
-    if let Ok(rd) = fs::read_dir(s.home()) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !ANDRO.contains(&name.as_str()) {
-                skipped.push(name);
-            }
+    let mut foreign = Vec::new();
+    for e in fs::read_dir(s.home()).with_context(|| format!("read {}", s.home().display()))? {
+        let name = e?.file_name().to_string_lossy().into_owned();
+        if !ANDRO.contains(&name.as_str()) {
+            foreign.push(name);
         }
     }
+    foreign.sort();
+    Ok(foreign)
+}
+
+/// List what isn't andro-managed so the user sees it was protected, never deleted.
+fn list_skipped_user_files(s: &Sdk) -> Result<()> {
+    let skipped = foreign_entries(s)?;
     if !skipped.is_empty() {
-        skipped.sort();
         println!("\nskipped (not andro-managed — left untouched):");
         for n in skipped {
             println!("  {n}");
         }
     }
+    Ok(())
 }
 
 /// Opt-in cleanup of the pre-containment leak in the real `~/.android` — only if
 /// every entry there is andro-attributable (never touch a shared dir).
-fn clean_legacy_android(dry: bool, verb: &str) -> Result<u64> {
+fn clean_legacy_android(sweep: &mut Sweep) -> Result<u64> {
     let Some(dir) = dirs::home_dir().map(|h| h.join(".android")) else {
         return Ok(0);
     };
     if !dir.exists() {
         return Ok(0);
     }
-    let entries: Vec<String> = fs::read_dir(&dir)
-        .with_context(|| format!("read {}", dir.display()))?
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    if !emulator::android_residue_is_andro_only(&entries) {
+    let Some(entries) = legacy_residue(&dir)? else {
         println!(
             "\n⚠️  {} holds non-andro files — left untouched. Remove manually if intended.",
             dir.display()
         );
         return Ok(0);
-    }
+    };
     println!("\nLEGACY ~/.android (andro-only residue):");
     let mut freed = 0;
     for name in &entries {
-        freed += reclaim(&dir.join(name), &format!("~/.android/{name}"), dry, verb);
+        freed += sweep.remove(&dir.join(name), &format!("~/.android/{name}"));
     }
     Ok(freed)
+}
+
+/// The entries of `~/.android` when all of them are andro's residue. A known name
+/// on another kind of entry (a directory called `userid`, a symlink) is not ours.
+fn legacy_residue(dir: &Path) -> Result<Option<Vec<String>>> {
+    if dir.is_symlink() {
+        return Ok(None);
+    }
+    let mut names = Vec::new();
+    for e in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let kind = e.file_type()?;
+        let expected = if name == "cache" {
+            kind.is_dir()
+        } else {
+            kind.is_file()
+        };
+        if !expected {
+            return Ok(None);
+        }
+        names.push(name);
+    }
+    Ok(emulator::android_residue_is_andro_only(&names).then_some(names))
 }
 
 /// `andro logcat` — stream adb logcat. `--clear` empties the buffer first;
@@ -996,14 +1117,7 @@ fn warn_legacy_residue() {
     let Some(dir) = dirs::home_dir().map(|h| h.join(".android")) else {
         return;
     };
-    let Ok(rd) = fs::read_dir(&dir) else {
-        return;
-    };
-    let entries: Vec<String> = rd
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    if emulator::android_residue_is_andro_only(&entries) {
+    if let Ok(Some(_)) = legacy_residue(&dir) {
         println!(
             "⚠️  legacy andro residue in {} — `andro autoclean --legacy --yes` removes it",
             dir.display()

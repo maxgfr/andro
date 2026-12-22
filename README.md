@@ -64,7 +64,7 @@ andro reverse <port>       # bridge a Mac host port into the emulator  [--list -
 # lifecycle & housekeeping
 andro up                   # provision + boot
 andro wait                 # block until the emulator is ready (scriptable)
-andro status               # running/booted? exits 0/2/3  [--json]
+andro status               # running/booted? exits 0/2/3 (1 if adb can't tell)  [--json]
 andro stop                 # stop the emulator, keep ~/.andro
 andro autoclean            # reclaim temp/cache/logs  [--reset --images --deep --dry-run --yes]
 andro clean --yes          # kill the emulator and remove ~/.andro
@@ -135,9 +135,14 @@ andro autoclean --deep --yes   # = --reset + --images
 andro autoclean --legacy --yes # remove pre-containment residue from ~/.android (only if andro-only)
 ```
 
-It refuses while the emulator is running (`andro stop` first), reports bytes
-freed per category, and **never deletes files it didn't create** (e.g. a
-screenshot you saved into the home dir is listed and skipped).
+It refuses unless the emulator is known to be stopped (`andro stop` first; an
+`offline` emulator, or an adb that does not answer, counts as running), reports
+bytes freed per category, and **never deletes files it didn't create** (e.g. a
+screenshot you saved into the home dir is listed and skipped). Nothing is ever
+deleted through a symlink, and a `--home` that andro did not set up is refused.
+Whatever could not be removed is named, and the exit code is then 1. A
+`--dry-run` writes nothing at all, so it does not ask adb whether an emulator
+runs: it only looks for its process.
 
 ## Self-contained — nothing left behind
 
@@ -160,10 +165,11 @@ On first `run`/`up`, `andro` provisions `~/.andro` end to end:
    `emulator` and the chosen **system image** (`google_apis` for phone,
    `android-tv` for `--tv`),
 3. creates an AVD (`andro` or `andro-tv`) — and recreates it when `--api` or
-   `--device` no longer match the one on disk (an AVD is disposable; only a
-   `--snapshot` quickboot state is lost),
+   `--device` no longer match the one on disk (an AVD is disposable: its apps
+   and data go with it, but only once the new one exists),
 4. boots the emulator (HVF), waits for `sys.boot_completed`, then waits until
-   PackageManager actually answers (so the first install can't race the boot).
+   PackageManager actually answers (so the first install can't race the boot);
+   if it never does, that is an error.
 
 `run` then installs (`adb install -r -g -t`, or `install-multiple` for split
 APKs/bundles — runtime permissions pre-granted), detects the new package (diffing

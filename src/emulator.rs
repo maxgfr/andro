@@ -64,6 +64,54 @@ pub fn boot_completed(getprop_output: &str) -> bool {
     getprop_output.trim() == "1"
 }
 
+/// The state adb gives each attached emulator (`device`, `offline`, …), read from
+/// `adb devices`. Other devices are ignored. `None` when the text is not a device
+/// list at all: that says nothing about what is running.
+pub fn emulator_states(adb_devices: &str) -> Option<Vec<String>> {
+    let states: Vec<String> = adb_devices
+        .lines()
+        .filter(|l| l.trim_start().starts_with("emulator-"))
+        .map(|l| l.split_whitespace().nth(1).unwrap_or("unknown").to_string())
+        .collect();
+    (!states.is_empty() || adb_devices.contains("List of devices")).then_some(states)
+}
+
+/// True for a whole PNG: the signature, and the chunk that ends every PNG.
+pub fn is_png(bytes: &[u8]) -> bool {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    const END: &[u8] = b"IEND\xae\x42\x60\x82";
+    bytes.starts_with(SIGNATURE) && bytes.windows(END.len()).any(|w| w == END)
+}
+
+/// Whether `am instrument -w` output shows tests that ran and passed; the reason
+/// when it does not.
+///
+/// A crashed runner reports none of JUnit's failure markers, only a result code
+/// other than -1 (`RESULT_OK`), so the absence of a failure proves nothing. Ask
+/// for JUnit's `OK (n tests)`, or for that code from a runner with its own report.
+pub fn instrumentation_verdict(output: &str) -> Result<(), String> {
+    for marker in ["FAILURES!!!", "INSTRUMENTATION_FAILED", "Error:"] {
+        if output.contains(marker) {
+            return Err(format!("the runner reported {marker}"));
+        }
+    }
+    let lines = || output.lines().map(str::trim);
+    if let Some(crash) = lines().find_map(|l| l.strip_prefix("INSTRUMENTATION_RESULT: shortMsg=")) {
+        return Err(crash.to_string());
+    }
+    if let Some(code) = lines().find_map(|l| l.strip_prefix("INSTRUMENTATION_CODE:"))
+        && code.trim() != "-1"
+    {
+        return Err(format!("the runner ended with code {}", code.trim()));
+    }
+    match lines().find_map(|l| l.strip_prefix("OK (")) {
+        Some(count) if count.starts_with("0 ") => Err("no test ran".to_string()),
+        Some(_) => Ok(()),
+        None if output.contains("INSTRUMENTATION_CODE:") => Ok(()),
+        None => Err("the runner reported no result".to_string()),
+    }
+}
+
 /// True once PackageManager actually answers `adb shell cmd package list
 /// packages` — i.e. it lists packages and shows no "service unavailable" error.
 ///
@@ -115,19 +163,17 @@ pub fn human_bytes(n: u64) -> String {
 /// Extract the AVD's `image.sysdir.1=<path>` value from a `config.ini`, trimmed
 /// of whitespace and any trailing slash. `None` if the key is absent.
 pub fn parse_image_sysdir(config_ini: &str) -> Option<String> {
-    config_ini
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("image.sysdir.1="))
-        .map(|v| v.trim().trim_end_matches('/').to_string())
+    config_value(config_ini, "image.sysdir.1").map(|v| v.trim_end_matches('/').to_string())
 }
 
-/// Read a `key=value` out of a `config.ini`, trimmed. `None` when absent.
+/// Read a `key=value` out of a `config.ini`, trimmed. The emulator also writes the
+/// `key = value` form. `None` when absent.
 pub fn config_value(config_ini: &str, key: &str) -> Option<String> {
-    let prefix = format!("{key}=");
     config_ini
         .lines()
-        .find_map(|l| l.trim().strip_prefix(&prefix))
-        .map(|v| v.trim().to_string())
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim() == key)
+        .map(|(_, v)| v.trim().to_string())
 }
 
 /// True when an existing AVD's `config.ini` still matches the requested system
@@ -287,7 +333,7 @@ fn is_andro_artifact(name: &str) -> bool {
         "emu-last-feature-flags.protobuf",
         "userid",
     ];
-    KNOWN.contains(&name) || name.starts_with("modem-nv-ram") || name.starts_with("emu-")
+    KNOWN.contains(&name) || name.starts_with("modem-nv-ram")
 }
 
 /// POSIX single-quote a string for a device-side `/system/bin/sh` command line.
@@ -364,6 +410,12 @@ mod tests {
             parse_image_sysdir(ini),
             Some("system-images/android-36/android-tv/arm64-v8a".to_string())
         );
+    }
+
+    #[test]
+    fn config_values_are_read_with_spaces_around_the_equals_sign() {
+        let ini = "image.sysdir.1 = system-images/x/\nhw.device.name = pixel\n";
+        assert!(avd_matches(ini, "system-images/x", "pixel"));
     }
 
     #[test]
@@ -600,6 +652,11 @@ Packages:
     }
 
     #[test]
+    fn android_residue_false_for_a_name_that_only_looks_like_ours() {
+        assert!(!android_residue_is_andro_only(&["emu-backups".into()]));
+    }
+
+    #[test]
     fn android_residue_false_when_empty() {
         assert!(!android_residue_is_andro_only(&[]));
     }
@@ -694,6 +751,46 @@ Packages:
         assert!(!boot_completed("0\n"));
         assert!(!boot_completed(""));
         assert!(!boot_completed("error: device offline"));
+    }
+
+    #[test]
+    fn emulator_states_reads_every_state_and_refuses_what_is_no_list() {
+        let list = "List of devices attached\nemulator-5554\toffline\nR58\tdevice\n";
+        assert_eq!(emulator_states(list), Some(vec!["offline".to_string()]));
+        assert_eq!(emulator_states("List of devices attached\n"), Some(vec![]));
+        assert_eq!(emulator_states(""), None);
+        assert_eq!(emulator_states("error: cannot connect to daemon"), None);
+    }
+
+    #[test]
+    fn a_png_is_whole_or_it_is_not_one() {
+        let png = b"\x89PNG\r\n\x1a\n....IDAT....IEND\xae\x42\x60\x82";
+        assert!(is_png(png));
+        assert!(!is_png(&png[..png.len() - 2]));
+        assert!(!is_png(b""));
+        assert!(!is_png(b"error: closed"));
+    }
+
+    #[test]
+    fn instrumentation_passes_only_on_a_reported_success() {
+        for pass in [
+            "com.x.LoginTest:..\n\nTime: 0.01\n\nOK (2 tests)\n",
+            "OK (1 test)\r\n",
+            "INSTRUMENTATION_RESULT: passed=3\nINSTRUMENTATION_CODE: -1\n",
+        ] {
+            assert_eq!(instrumentation_verdict(pass), Ok(()), "{pass}");
+        }
+        for fail in [
+            "",
+            "Success",
+            "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n",
+            "INSTRUMENTATION_CODE: 0\n",
+            "OK (0 tests)\n",
+            "FAILURES!!!\nTests run: 2,  Failures: 1\n",
+            "OK (2 tests)\nINSTRUMENTATION_RESULT: shortMsg=Process crashed.\n",
+        ] {
+            assert!(instrumentation_verdict(fail).is_err(), "{fail}");
+        }
     }
 
     #[test]
