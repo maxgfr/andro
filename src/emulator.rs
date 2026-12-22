@@ -290,9 +290,60 @@ fn is_andro_artifact(name: &str) -> bool {
     KNOWN.contains(&name) || name.starts_with("modem-nv-ram") || name.starts_with("emu-")
 }
 
+/// POSIX single-quote a string for a device-side `/system/bin/sh` command line.
+/// Wraps in `'…'` and renders any embedded `'` as `'\''`.
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Build the device-side `am start` command for a VIEW intent (deep link).
+///
+/// `adb shell <a> <b> …` joins its arguments with spaces and hands one
+/// unquoted line to the device shell, which then word-splits it. A URL with a
+/// space, `&`, `;`, `?`, `|` or other shell metacharacter — ordinary in query
+/// strings and custom schemes — would be split or interpreted on the device.
+/// Pass the whole `am start` line as a single argument with the URL (and
+/// package) single-quoted so the device shell sees one token.
+pub fn view_intent_command(url: &str, pkg: Option<&str>) -> String {
+    let mut cmd = format!(
+        "am start -a android.intent.action.VIEW -d {}",
+        sh_single_quote(url)
+    );
+    if let Some(p) = pkg {
+        cmd.push_str(" -p ");
+        cmd.push_str(&sh_single_quote(p));
+    }
+    cmd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_intent_command_quotes_the_url() {
+        // A plain URL is single-quoted as one device-shell token.
+        assert_eq!(
+            view_intent_command("https://example.com/path", None),
+            "am start -a android.intent.action.VIEW -d 'https://example.com/path'"
+        );
+        // Query strings (`&`, `?`), spaces and custom schemes stay in one token
+        // instead of being split or backgrounded by the device shell.
+        assert_eq!(
+            view_intent_command("myapp://x?a=1&b=2 c", None),
+            "am start -a android.intent.action.VIEW -d 'myapp://x?a=1&b=2 c'"
+        );
+        // Optional package is quoted too.
+        assert_eq!(
+            view_intent_command("https://e.com", Some("com.example.app")),
+            "am start -a android.intent.action.VIEW -d 'https://e.com' -p 'com.example.app'"
+        );
+        // An embedded single quote is escaped as '\'' so the token stays intact.
+        assert_eq!(
+            view_intent_command("myapp://x?q=i't", None),
+            "am start -a android.intent.action.VIEW -d 'myapp://x?q=i'\\''t'"
+        );
+    }
 
     #[test]
     fn human_bytes_scales_units() {

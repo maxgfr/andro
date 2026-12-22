@@ -318,21 +318,12 @@ pub fn list(cfg: &Config, system: bool, json: bool) -> Result<()> {
 /// `andro open <url>` — fire a VIEW intent (deep-link / URL-scheme testing).
 pub fn open(cfg: &Config, url: &str, pkg: Option<&str>) -> Result<()> {
     let s = sdk(cfg);
-    let mut args = vec![
-        "shell",
-        "am",
-        "start",
-        "-a",
-        "android.intent.action.VIEW",
-        "-d",
-        url,
-    ];
-    if let Some(p) = pkg {
-        args.push("-p");
-        args.push(p);
-    }
+    // Build the device-side command with the URL quoted, so a deep link with a
+    // space, `&`, `?` or other shell metacharacter is not split by adb's
+    // space-joining or the device shell (see `view_intent_command`).
+    let command = emulator::view_intent_command(url, pkg);
     // am start's exit code is unreliable; inspect the output for an Error: line.
-    let (ok, out) = s.adb_output(&args);
+    let (ok, out) = s.adb_output(&["shell", &command]);
     if !ok || out.contains("Error:") {
         bail!("could not open {url}:\n{}", out.trim());
     }
