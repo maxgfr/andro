@@ -358,15 +358,21 @@ fn a_live_emulator_process_blocks_cleanup_when_adb_lists_none() {
         .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    fs::write(&lock, format!("{}\n", child.id())).unwrap();
-    let real = b.andro(&["autoclean"]);
-    let dry = b.andro(&["autoclean", "--dry-run"]);
-    let kept = lock.exists();
+    let runs: Vec<_> = ["\n", "\0", ""]
+        .map(|end| {
+            fs::write(&lock, format!("{}{end}", child.id())).unwrap();
+            let real = b.andro(&["autoclean"]);
+            let dry = b.andro(&["autoclean", "--dry-run"]);
+            (end, real, dry, lock.exists())
+        })
+        .into();
     child.kill().unwrap();
     child.wait().unwrap();
-    assert_eq!(real.status.code(), Some(1), "{}", text(&real));
-    assert_eq!(dry.status.code(), Some(1), "{}", text(&dry));
-    assert!(kept);
+    for (end, real, dry, kept) in runs {
+        assert_eq!(real.status.code(), Some(1), "{end:?}: {}", text(&real));
+        assert_eq!(dry.status.code(), Some(1), "{end:?}: {}", text(&dry));
+        assert!(kept, "{end:?}");
+    }
     // The same lock after a crash is stale.
     let out = b.andro(&["autoclean"]);
     assert!(out.status.success(), "{}", text(&out));

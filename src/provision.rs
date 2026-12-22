@@ -365,7 +365,12 @@ pub fn avd_holder(sdk: &Sdk) -> Option<u32> {
         .flatten()
         .find_map(|avd| {
             let lock = avd.path().join("hardware-qemu.ini.lock");
-            let pid: u32 = fs::read_to_string(lock).ok()?.trim().parse().ok()?;
+            // The pid may end with a newline or, written as a C string, a NUL.
+            let text = fs::read_to_string(lock).ok()?;
+            let pid: u32 = text
+                .trim_matches(|c: char| !c.is_ascii_digit())
+                .parse()
+                .ok()?;
             let ps = Command::new("ps")
                 .args(["-p", &pid.to_string(), "-o", "command="])
                 .output()
