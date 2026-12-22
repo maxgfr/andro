@@ -47,24 +47,29 @@ pub fn run(
     provision::up(&s, cfg)?;
 
     let pkgs = ["shell", "pm", "list", "packages", "-3"];
-    let before = emulator::parse_packages(&s.adb_capture(&pkgs).unwrap_or_default());
+    // Without this list nothing tells the new package from those already there.
+    let before = s
+        .adb_capture(&pkgs)
+        .ok()
+        .map(|o| emulator::parse_packages(&o));
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("app");
     eprintln!("📦 installing {name}…");
     install_target(&s, target, downgrade)?;
     let after = emulator::parse_packages(&s.adb_capture(&pkgs)?);
 
-    let pkg = emulator::newly_installed(&before, &after)
-        .into_iter()
-        .next()
+    let pkg = before
+        .and_then(|b| emulator::newly_installed(&b, &after).into_iter().next())
         // Reinstalling an app the device already has adds nothing to the package
-        // list, so fall back to whichever third-party package was just written
-        // rather than to an arbitrary one.
-        .or_else(|| just_updated_package(&s, &after))
-        .or_else(|| after.last().cloned())
-        .context("could not determine the installed package")?;
-    println!("✅ installed {pkg}");
+        // list, so fall back to whichever third-party package was just written,
+        // never to an arbitrary one.
+        .or_else(|| just_updated_package(&s, &after));
+    println!("✅ installed {}", pkg.as_deref().unwrap_or(name));
 
     if launch {
+        let pkg = pkg.context(
+            "installed, but could not tell which package it is — \
+             start it with `andro launch <pkg>` (`andro list` shows the names)",
+        )?;
         eprintln!("🚀 launching {pkg} ({:?})…", cfg.profile);
         launch_app(&s, cfg, &pkg)?;
         println!("✅ {pkg} launched");
@@ -181,9 +186,19 @@ fn install_apks(s: &Sdk, apks: &[PathBuf], downgrade: bool) -> Result<()> {
         args.push(a.to_string_lossy().into_owned());
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    s.adb_capture(&refs)
+    let out = s
+        .adb_capture(&refs)
         .with_context(|| format!("adb {verb} failed"))?;
-    Ok(())
+    reject_failure(&out).with_context(|| format!("adb {verb} failed"))
+}
+
+/// adb can exit 0 on an install or uninstall the device refused, and only say
+/// `Failure [REASON]`.
+fn reject_failure(out: &str) -> Result<()> {
+    match out.lines().find(|l| l.trim_start().starts_with("Failure")) {
+        Some(line) => bail!("{}", line.trim()),
+        None => Ok(()),
+    }
 }
 
 /// All `.apk` files under `dir` (recursively), sorted for a deterministic set.
@@ -242,6 +257,7 @@ pub fn launch(cfg: &Config, pkg: &str) -> Result<()> {
 pub fn uninstall(cfg: &Config, pkg: &str) -> Result<()> {
     let s = sdk(cfg);
     s.adb_capture(&["uninstall", pkg])
+        .and_then(|out| reject_failure(&out))
         .with_context(|| format!("failed to uninstall {pkg}"))?;
     println!("🗑  uninstalled {pkg}");
     Ok(())
@@ -272,9 +288,35 @@ pub fn screenshot(cfg: &Config, out: Option<&Path>) -> Result<()> {
     let png = s
         .adb_bytes(&["exec-out", "screencap", "-p"])
         .context("screencap failed (is the emulator running?)")?;
-    fs::write(&dest, &png).with_context(|| format!("failed to write {}", dest.display()))?;
+    if !emulator::is_png(&png) {
+        bail!(
+            "screencap returned no complete image ({} bytes) — {} was not written",
+            png.len(),
+            dest.display()
+        );
+    }
+    save(&dest, |to| Ok(fs::write(to, &png)?))?;
     println!("📸 saved {}", dest.display());
     Ok(())
+}
+
+/// Let `write` make a side file and move it over `dest` once it is whole, so a
+/// failed capture leaves the previous one alone. A device or a pipe such as
+/// `/dev/stdout` can only be written in place.
+fn save(dest: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let failed = || format!("failed to write {}", dest.display());
+    if dest.starts_with("/dev") || (dest.exists() && !dest.is_file()) {
+        return write(dest).with_context(failed);
+    }
+    let target = fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+    let mut part = target.as_os_str().to_owned();
+    part.push(format!(".{}.part", std::process::id()));
+    let part = PathBuf::from(part);
+    let res = write(&part).and_then(|()| Ok(fs::rename(&part, &target)?));
+    if res.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    res.with_context(failed)
 }
 
 /// `andro clear <pkg>` — wipe an app's data (`pm clear`); a fast pristine first-run.
@@ -345,7 +387,7 @@ pub fn applog(cfg: &Config, pkg: &str, clear: bool, crash: bool) -> Result<()> {
         bail!("{pkg} is not running — launch it first (e.g. `andro launch {pkg}`)");
     }
     if clear {
-        let _ = s.adb_try(&["logcat", "-c"]);
+        clear_log(&s);
     }
     let pid_arg = format!("--pid={pid}");
     let mut args = vec!["logcat", &pid_arg];
@@ -362,6 +404,14 @@ pub fn applog(cfg: &Config, pkg: &str, clear: bool, crash: bool) -> Result<()> {
         bail!("adb logcat exited with an error");
     }
     Ok(())
+}
+
+/// Empty the log buffer. Android refuses now and then; say so, since the lines
+/// that follow then include old ones.
+fn clear_log(s: &Sdk) {
+    if let Err(e) = s.adb_capture(&["logcat", "-c"]) {
+        eprintln!("⚠️  the log buffer was not cleared: {e:#}");
+    }
 }
 
 /// `andro wait` — block until the running emulator is ready (scriptable barrier).
@@ -438,6 +488,8 @@ pub fn record(cfg: &Config, out: Option<&Path>, time_secs: u32) -> Result<()> {
     let dest = out
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("recording.mp4"));
+    // A clip left by an earlier run must not pass for this one.
+    let _ = s.adb_try(&["shell", "rm", "-f", device_path]);
     eprintln!("⏺  recording {secs}s…");
     s.adb_capture(&[
         "shell",
@@ -447,9 +499,15 @@ pub fn record(cfg: &Config, out: Option<&Path>, time_secs: u32) -> Result<()> {
         device_path,
     ])
     .context("screenrecord failed")?;
-    let d = dest.to_string_lossy();
-    s.adb_capture(&["pull", device_path, d.as_ref()])
-        .context("failed to pull recording")?;
+    save(&dest, |to| {
+        s.adb_capture(&["pull", device_path, to.to_string_lossy().as_ref()])
+            .context("failed to pull recording")?;
+        let clip = fs::metadata(to)?;
+        if clip.is_file() && clip.len() == 0 {
+            bail!("the recording is empty");
+        }
+        Ok(())
+    })?;
     let _ = s.adb_try(&["shell", "rm", device_path]);
     println!("🎬 saved {}", dest.display());
     Ok(())
@@ -472,12 +530,11 @@ pub fn test(cfg: &Config, pkg: &str, runner: Option<&str>, class: Option<&str>) 
     args.push(&target);
     let (ok, out) = s.adb_output(&args);
     print!("{out}");
-    if !ok
-        || out.contains("FAILURES!!!")
-        || out.contains("INSTRUMENTATION_FAILED")
-        || out.contains("Error:")
-    {
-        bail!("instrumentation tests failed");
+    if !ok {
+        bail!("instrumentation tests failed: adb exited with an error");
+    }
+    if let Err(why) = emulator::instrumentation_verdict(&out) {
+        bail!("instrumentation tests failed: {why}");
     }
     println!("✅ tests passed");
     Ok(())
@@ -1032,7 +1089,7 @@ fn legacy_residue(dir: &Path) -> Result<Option<Vec<String>>> {
 pub fn logcat(cfg: &Config, dump: bool, clear: bool) -> Result<()> {
     let s = sdk(cfg);
     if clear {
-        let _ = s.adb_try(&["logcat", "-c"]);
+        clear_log(&s);
     }
     if dump {
         let out = s

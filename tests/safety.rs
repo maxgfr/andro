@@ -8,9 +8,11 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_andro");
 const NONE_ATTACHED: &str = "devices) echo 'List of devices attached';;";
+const ONLINE: &str = r"devices) printf 'List of devices attached\nemulator-5554\tdevice\n';; 'emu avd name') printf 'andro\nOK\n';;";
 const BOOTED: &str = "'shell getprop sys.boot_completed') echo 1;; \
                       'shell cmd package list packages') echo package:android;;";
 
@@ -489,4 +491,161 @@ fn an_interrupted_replacement_is_undone() {
     let out = b.andro(&["up"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(avd.join("andro.avd/userdata-qemu.img.qcow2").exists());
+}
+
+// ---- successes that must be earned ---------------------------------------------
+
+#[test]
+fn a_bad_capture_keeps_the_previous_file() {
+    let b = Sandbox::new("screenshot");
+    let shot = b.file("screenshot.png");
+    let clip = b.file("recording.mp4");
+    for arm in [
+        "exit 0",
+        r"printf '\211PNG\r\n\032\ncut short'",
+        "echo 'error: closed'",
+    ] {
+        b.adb(&format!("'exec-out screencap -p') {arm};;"));
+        let out = b.andro(&["screenshot"]);
+        assert_eq!(out.status.code(), Some(1), "{arm}: {}", text(&out));
+        assert_eq!(fs::read_to_string(&shot).unwrap(), "precious", "{arm}");
+    }
+    for arm in [": > \"$3\"", "echo x > \"$3\"; exit 1"] {
+        b.adb(&format!("pull*) {arm};;"));
+        let out = b.andro(&["record", "--time", "1"]);
+        assert_eq!(out.status.code(), Some(1), "{arm}: {}", text(&out));
+        assert_eq!(fs::read_to_string(&clip).unwrap(), "precious", "{arm}");
+    }
+    b.adb(
+        r#"'exec-out screencap -p') printf '\211PNG\r\n\032\n....IEND\256\102\140\202';;
+pull*) echo clip > "$3";;"#,
+    );
+    let out = b.andro(&["screenshot"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(fs::read(&shot).unwrap().starts_with(b"\x89PNG"));
+    let out = b.andro(&["screenshot", "/dev/stdout"]);
+    assert!(out.stdout.starts_with(b"\x89PNG"), "{}", text(&out));
+    let out = b.andro(&["record", "--time", "1"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(fs::read_to_string(&clip).unwrap(), "clip\n");
+    let left: Vec<_> = fs::read_dir(&b.root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".part"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn run_never_launches_a_package_it_guessed() {
+    let b = Sandbox::new("run");
+    let apk = b.file("app.apk");
+    let apk = apk.to_str().unwrap();
+    // The first listing fails, the second names an app that was already there.
+    let listing = r#"'shell pm list packages -3') [ -e "$0.asked" ] || { : > "$0.asked"; exit 1; }
+echo package:com.existing; echo package:com.new;;
+install*) echo Success;;
+*resolve-activity*com.existing*) echo com.existing/.Main;;
+*resolve-activity*com.new*) echo com.new/.Main;;"#;
+    let dumpsys = "'shell dumpsys package packages') printf 'Package [com.existing] (1):\\n\
+                   lastUpdateTime=2026-01-01 00:00:00\\nPackage [com.new] (2):\\n\
+                   lastUpdateTime=2026-12-01 00:00:00\\n';;";
+    let asked = b.home().join("sdk/platform-tools/adb.asked");
+    let calls = b.root.join("adb-calls");
+
+    let base = format!("{ONLINE} {BOOTED} {listing}");
+    b.provisioned("exit 0");
+    b.avd("pixel");
+    b.adb(&base);
+    let out = b.andro(&["run", apk]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let log = fs::read_to_string(&calls).unwrap();
+    assert!(!log.contains("am start"), "{log}");
+    assert!(!text(&out).contains("com.existing"), "{}", text(&out));
+
+    // Without a launch the install is all there is to report.
+    fs::remove_file(&asked).unwrap();
+    let out = b.andro(&["install", apk]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("installed app.apk"), "{}", text(&out));
+
+    // The time of the update tells them apart.
+    fs::remove_file(&asked).unwrap();
+    b.adb(&format!("{base} {dumpsys}"));
+    let out = b.andro(&["run", apk]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("com.new launched"), "{}", text(&out));
+}
+
+#[test]
+fn a_refused_install_or_uninstall_is_a_failure() {
+    let b = Sandbox::new("refused");
+    let apk = b.file("app.apk");
+    b.provisioned("exit 0");
+    b.avd("pixel");
+    b.adb(&format!(
+        "{ONLINE} {BOOTED} install*|uninstall*) echo 'Failure [DELETE_FAILED]';;"
+    ));
+    for args in [
+        &["uninstall", "com.x"][..],
+        &["install", apk.to_str().unwrap()],
+    ] {
+        let out = b.andro(args);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        assert!(text(&out).contains("DELETE_FAILED"), "{}", text(&out));
+    }
+}
+
+#[test]
+fn a_crashed_test_run_fails() {
+    let b = Sandbox::new("test");
+    b.adb(
+        "*instrument*) echo 'INSTRUMENTATION_RESULT: shortMsg=Process crashed.'; \
+         echo 'INSTRUMENTATION_CODE: 0';;",
+    );
+    let out = b.andro(&["test", "com.x"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("Process crashed."), "{}", text(&out));
+    b.adb("*instrument*) echo 'OK (3 tests)';;");
+    let out = b.andro(&["test", "com.x"]);
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+#[test]
+fn wait_gives_up_when_package_manager_never_answers() {
+    let b = Sandbox::new("wait");
+    b.adb(&format!(
+        "{ONLINE} 'shell getprop sys.boot_completed') echo 1;; *) exit 1;;"
+    ));
+    let start = Instant::now();
+    let out = b.andro(&["wait", "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        text(&out).contains("did not become ready"),
+        "{}",
+        text(&out)
+    );
+    assert!(start.elapsed() < Duration::from_secs(20));
+    let out = b.andro(&["wait", "--timeout", "1", "--boot-only"]);
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+#[test]
+fn the_readme_configuration_works_as_printed() {
+    let b = Sandbox::new("readme");
+    let readme = include_str!("../README.md");
+    let toml = readme
+        .split("```toml\n")
+        .nth(1)
+        .and_then(|t| t.split("```").next())
+        .expect("a toml example");
+    fs::write(b.home().join("config.toml"), toml).unwrap();
+    let out = b.andro(&["doctor"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let shown = text(&out);
+    assert!(
+        shown.contains("system-images;android-34;android-tv;"),
+        "{shown}"
+    );
+    assert!(shown.contains("device: tv_4k"), "{shown}");
 }
