@@ -112,7 +112,7 @@ andro -s R58M123ABC run app.apk     # installs on that device, boots nothing
 - **Several devices and no choice**: the command stops, does nothing and lists the
   serials. With a single device attached, that one is used, a phone included.
 - **A serial that is unknown, `offline` or `unauthorized`** is an error before
-  anything is done.
+  anything is done; `wait` waits for that device instead.
 - `up`, `run`, `install`, `launch`, `wait`, `status`, `stop` and `clean` are about the
   **emulator** unless you name a device: a phone next to it is never touched, and only
   a second emulator makes them ask. `status`, `stop` and `clean` accept an emulator

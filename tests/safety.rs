@@ -848,7 +848,6 @@ fn a_device_that_cannot_be_used_is_refused_before_anything() {
             &["list"],
             &["run", "app.apk"],
             &["up"],
-            &["wait"],
             &["status"],
             &["stop"],
             &["clean", "--yes"],
@@ -875,6 +874,26 @@ fn a_device_that_cannot_be_used_is_refused_before_anything() {
     let out = b.andro(&["-s", "", "clear", "com.x"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert_eq!(b.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn wait_waits_for_a_named_device_and_for_no_other() {
+    let b = Sandbox::new("named-wait");
+    b.fleet(&[(EMU, "device")]);
+    let out = b.andro(&["-s", PHONE, "wait", "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains(PHONE), "{}", text(&out));
+    assert_eq!(b.calls(), Vec::<String>::new());
+
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            b.attach("devices", &[(EMU, "device"), (PHONE, "device")]);
+        });
+        let out = b.andro(&["-s", PHONE, "wait", "--timeout", "30"]);
+        assert!(out.status.success(), "{}", text(&out));
+    });
+    assert!(only_reached(&b.calls(), PHONE));
 }
 
 /// The only device may change between the check and the command.

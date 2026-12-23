@@ -430,8 +430,9 @@ fn clear_log(s: &Sdk) {
 
 /// `andro wait` — block until the running emulator is ready (scriptable barrier).
 pub fn wait(cfg: &Config, timeout_secs: u64, boot_only: bool) -> Result<()> {
-    // Without a name it is the emulator, which may not be attached yet.
-    let s = match cfg.serial {
+    // The device may not be attached yet, named or not: this waits for it.
+    let s = match cfg.serial.as_deref() {
+        Some(serial) if !serial.is_empty() && sdk(cfg).adb().exists() => sdk(cfg).aimed_at(serial),
         Some(_) => device(cfg)?,
         None => sdk(cfg),
     };
