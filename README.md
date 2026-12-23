@@ -235,7 +235,8 @@ ANDRO_E2E_APK=/path/app.apk cargo test -- --ignored e2e
 ```
 
 Releases are cut by **semantic-release** from Conventional Commits; macOS
-binaries (arm64 + x86_64) are attached to each GitHub release, and the
+binaries (arm64 + x86_64) are attached to each GitHub release before it is
+published, and the
 [Homebrew tap](https://github.com/maxgfr/homebrew-tap) (`maxgfr/tap/andro`)
 auto-updates its formula from the latest release within a day.
 
