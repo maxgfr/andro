@@ -108,13 +108,28 @@ pub fn bundletool_url() -> String {
 }
 
 /// Holds the `~/.andro` layout and runs SDK tools with the right environment.
+#[derive(Clone)]
 pub struct Sdk {
     home: PathBuf,
+    /// The device every adb call is for; `None` leaves the choice to adb.
+    serial: Option<String>,
 }
 
 impl Sdk {
     pub fn new(home: PathBuf) -> Self {
-        Self { home }
+        Self { home, serial: None }
+    }
+
+    /// The same SDK, with every adb call aimed at the device `serial`.
+    pub fn aimed_at(&self, serial: &str) -> Self {
+        Self {
+            home: self.home.clone(),
+            serial: Some(serial.to_string()),
+        }
+    }
+
+    pub fn serial(&self) -> Option<&str> {
+        self.serial.as_deref()
     }
 
     pub fn home(&self) -> &Path {
@@ -215,6 +230,12 @@ impl Sdk {
             .env("TMPDIR", self.tmp_dir())
             .env("ANDROID_TMP", self.tmp_dir())
             .env("PATH", path);
+        // How adb and bundletool both take a serial. Only one that was checked gets
+        // there, never the caller's own ANDROID_SERIAL (see `provision::on_device`).
+        match &self.serial {
+            Some(serial) => c.env("ANDROID_SERIAL", serial),
+            None => c.env_remove("ANDROID_SERIAL"),
+        };
         c
     }
 

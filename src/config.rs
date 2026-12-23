@@ -39,6 +39,8 @@ pub struct Config {
     pub abi: String,
     /// Emulator boot tuning.
     pub boot: BootOptions,
+    /// Serial of the device to act on (`-s`, else `ANDROID_SERIAL`), as typed.
+    pub serial: Option<String>,
 }
 
 impl Config {
@@ -61,6 +63,7 @@ impl Config {
             device: device.unwrap_or_else(|| profile.default_device().to_string()),
             abi: sdk::abi_for_arch(arch).to_string(),
             boot,
+            serial: None,
         }
     }
 

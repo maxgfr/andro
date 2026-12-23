@@ -19,14 +19,26 @@ fn sdk(cfg: &Config) -> Sdk {
     Sdk::new(cfg.home.clone())
 }
 
-/// `andro up` — provision and boot.
+/// The SDK aimed at the device to act on, chosen before anything is done.
+fn device(cfg: &Config) -> Result<Sdk> {
+    provision::on_device(&sdk(cfg), cfg)
+}
+
+/// The same for the commands about the emulator itself.
+fn emulator_device(cfg: &Config) -> Result<Sdk> {
+    provision::on_emulator(&sdk(cfg), cfg)
+}
+
+/// `andro up` — provision and boot, or wait for the device named with `-s`.
 pub fn up(cfg: &Config) -> Result<()> {
-    let s = sdk(cfg);
-    provision::up(&s, cfg)?;
-    println!(
-        "✅ emulator ready ({:?}, android-{}, {})",
-        cfg.profile, cfg.api, cfg.device
-    );
+    provision::up(&sdk(cfg), cfg)?;
+    match &cfg.serial {
+        Some(serial) => println!("✅ {serial} ready"),
+        None => println!(
+            "✅ emulator ready ({:?}, android-{}, {})",
+            cfg.profile, cfg.api, cfg.device
+        ),
+    }
     Ok(())
 }
 
@@ -43,8 +55,11 @@ pub fn run(
     if !target.exists() {
         bail!("install target not found: {}", target.display());
     }
-    let s = sdk(cfg);
-    provision::up(&s, cfg)?;
+    if clean_after {
+        // `clean` stops an emulator: refuse any other device before installing on it.
+        emulator_device(cfg)?;
+    }
+    let s = provision::up(&sdk(cfg), cfg)?;
 
     let pkgs = ["shell", "pm", "list", "packages", "-3"];
     // Without this list nothing tells the new package from those already there.
@@ -245,8 +260,7 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
 
 /// `andro launch <pkg>` — launch an already-installed app (boots if needed).
 pub fn launch(cfg: &Config, pkg: &str) -> Result<()> {
-    let s = sdk(cfg);
-    provision::up(&s, cfg)?;
+    let s = provision::up(&sdk(cfg), cfg)?;
     eprintln!("🚀 launching {pkg} ({:?})…", cfg.profile);
     launch_app(&s, cfg, pkg)?;
     println!("✅ {pkg} launched");
@@ -255,7 +269,7 @@ pub fn launch(cfg: &Config, pkg: &str) -> Result<()> {
 
 /// `andro uninstall <pkg>` — remove an installed app.
 pub fn uninstall(cfg: &Config, pkg: &str) -> Result<()> {
-    let s = sdk(cfg);
+    let s = device(cfg)?;
     s.adb_capture(&["uninstall", pkg])
         .and_then(|out| reject_failure(&out))
         .with_context(|| format!("failed to uninstall {pkg}"))?;
@@ -265,7 +279,7 @@ pub fn uninstall(cfg: &Config, pkg: &str) -> Result<()> {
 
 /// `andro shell [args…]` — passthrough to `adb shell`.
 pub fn shell(cfg: &Config, args: &[String]) -> Result<()> {
-    let s = sdk(cfg);
+    let s = device(cfg)?;
     let status = s
         .command(&s.adb())
         .arg("shell")
@@ -280,7 +294,7 @@ pub fn shell(cfg: &Config, args: &[String]) -> Result<()> {
 
 /// `andro screenshot [out.png]` — capture the screen to a PNG (defaults to CWD).
 pub fn screenshot(cfg: &Config, out: Option<&Path>) -> Result<()> {
-    let s = sdk(cfg);
+    let s = device(cfg)?;
     let dest = out
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("screenshot.png"));
@@ -321,7 +335,7 @@ fn save(dest: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
 
 /// `andro clear <pkg>` — wipe an app's data (`pm clear`); a fast pristine first-run.
 pub fn clear(cfg: &Config, pkg: &str) -> Result<()> {
-    let s = sdk(cfg);
+    let s = device(cfg)?;
     let out = s
         .adb_capture(&["shell", "pm", "clear", &emulator::sh_single_quote(pkg)])
         .with_context(|| format!("failed to clear {pkg}"))?;
@@ -334,7 +348,7 @@ pub fn clear(cfg: &Config, pkg: &str) -> Result<()> {
 
 /// `andro list` — installed packages (third-party by default; `--system` for all).
 pub fn list(cfg: &Config, system: bool, json: bool) -> Result<()> {
-    let s = sdk(cfg);
+    let s = device(cfg)?;
     let mut args = vec!["shell", "pm", "list", "packages"];
     if !system {
         args.push("-3");
@@ -359,7 +373,7 @@ pub fn list(cfg: &Config, system: bool, json: bool) -> Result<()> {
 
 /// `andro open <url>` — fire a VIEW intent (deep-link / URL-scheme testing).
 pub fn open(cfg: &Config, url: &str, pkg: Option<&str>) -> Result<()> {
-    let s = sdk(cfg);
+    let s = device(cfg)?;
     // Build the device-side command with the URL quoted, so a deep link with a
     // space, `&`, `?` or other shell metacharacter is not split by adb's
     // space-joining or the device shell (see `view_intent_command`).
@@ -375,7 +389,7 @@ pub fn open(cfg: &Config, url: &str, pkg: Option<&str>) -> Result<()> {
 
 /// `andro applog <pkg>` — stream just this app's logcat lines (filtered by PID).
 pub fn applog(cfg: &Config, pkg: &str, clear: bool, crash: bool) -> Result<()> {
-    let s = sdk(cfg);
+    let s = device(cfg)?;
     let pid = s
         .adb_capture(&["shell", "pidof", &emulator::sh_single_quote(pkg)])
         .unwrap_or_default()
@@ -416,7 +430,11 @@ fn clear_log(s: &Sdk) {
 
 /// `andro wait` — block until the running emulator is ready (scriptable barrier).
 pub fn wait(cfg: &Config, timeout_secs: u64, boot_only: bool) -> Result<()> {
-    let s = sdk(cfg);
+    // Without a name it is the emulator, which may not be attached yet.
+    let s = match cfg.serial {
+        Some(_) => device(cfg)?,
+        None => sdk(cfg),
+    };
     provision::wait_ready(&s, Duration::from_secs(timeout_secs), boot_only)?;
     println!("✅ ready");
     Ok(())
@@ -424,7 +442,7 @@ pub fn wait(cfg: &Config, timeout_secs: u64, boot_only: bool) -> Result<()> {
 
 /// `andro push <local> <remote>` — copy a file onto the device.
 pub fn push(cfg: &Config, local: &Path, remote: &str) -> Result<()> {
-    let s = sdk(cfg);
+    let s = device(cfg)?;
     let l = local.to_string_lossy();
     s.adb_capture(&["push", l.as_ref(), remote])
         .with_context(|| format!("failed to push {}", local.display()))?;
@@ -435,7 +453,7 @@ pub fn push(cfg: &Config, local: &Path, remote: &str) -> Result<()> {
 /// `andro pull <remote> [local]` — copy a file off the device. Without `local`
 /// it lands in the consolidated `~/.andro/tmp`.
 pub fn pull(cfg: &Config, remote: &str, local: Option<&Path>) -> Result<()> {
-    let s = sdk(cfg);
+    let s = device(cfg)?;
     let _ = fs::create_dir_all(s.tmp_dir());
     let dest = local.map(Path::to_path_buf).unwrap_or_else(|| {
         let name = Path::new(remote).file_name().unwrap_or_default();
@@ -457,7 +475,7 @@ pub fn reverse(
     list: bool,
     remove_all: bool,
 ) -> Result<()> {
-    let s = sdk(cfg);
+    let s = device(cfg)?;
     if list {
         let out = s
             .adb_capture(&["reverse", "--list"])
@@ -482,7 +500,7 @@ pub fn reverse(
 /// `andro record [out.mp4]` — record the screen for `--time` seconds, then pull it.
 /// (screenrecord hard-caps clips at 180s; no SIGINT plumbing needed.)
 pub fn record(cfg: &Config, out: Option<&Path>, time_secs: u32) -> Result<()> {
-    let s = sdk(cfg);
+    let s = device(cfg)?;
     let secs = time_secs.clamp(1, 180);
     let device_path = "/sdcard/andro-record.mp4";
     let dest = out
@@ -516,7 +534,7 @@ pub fn record(cfg: &Config, out: Option<&Path>, time_secs: u32) -> Result<()> {
 /// `andro test <pkg>` — run instrumentation tests, exit non-zero on failure.
 /// Assumes the app + test APKs are installed (e.g. via `run` on a split set).
 pub fn test(cfg: &Config, pkg: &str, runner: Option<&str>, class: Option<&str>) -> Result<()> {
-    let s = sdk(cfg);
+    let s = device(cfg)?;
     let runner = runner.unwrap_or("androidx.test.runner.AndroidJUnitRunner");
     // Quoted for the device shell: it would expand `$Inner` in `Outer$Inner`.
     let target = emulator::sh_single_quote(&format!("{pkg}/{runner}"));
@@ -576,15 +594,14 @@ fn launch_app(s: &Sdk, cfg: &Config, pkg: &str) -> Result<()> {
 /// so scripts can branch; `--json` prints a flat object. Exits 1 when adb does
 /// not answer: that is not "not running".
 pub fn status(cfg: &Config, json: bool) -> Result<()> {
-    let s = sdk(cfg);
-    let running = match provision::emulator_state(&s) {
-        EmulatorState::Stopped => false,
-        EmulatorState::Online | EmulatorState::Unreachable(_) => true,
-        EmulatorState::Unknown(why) => {
-            bail!("could not tell whether the emulator is running ({why})")
-        }
-    };
-    let booted = running && provision::is_booted(&s);
+    let s = emulator_device(cfg)?;
+    let state = provision::emulator_state(&s);
+    if let EmulatorState::Unknown(why) = &state {
+        bail!("could not tell whether the emulator is running ({why})")
+    }
+    let running = state != EmulatorState::Stopped;
+    // Only an attached one is asked: a phone would answer in its place.
+    let booted = state == EmulatorState::Online && provision::is_booted(&s);
     // Which AVD is actually up — not necessarily the one this profile asks for.
     let running_avd = if running {
         provision::running_avd_name(&s)
@@ -630,7 +647,7 @@ pub fn status(cfg: &Config, json: bool) -> Result<()> {
 /// behind an exit code of 0. Confirm the device really goes away, ask a second
 /// time if it hasn't, and fail loudly rather than lie.
 pub fn stop(cfg: &Config) -> Result<()> {
-    let s = sdk(cfg);
+    let s = emulator_device(cfg)?;
     if stop_emulator(&s)? {
         println!("⏹  emulator stopped");
     } else {
@@ -719,12 +736,16 @@ pub fn clean(cfg: &Config, yes: bool) -> Result<()> {
     // These target andro's dedicated adb port, not the user's global 5037 server.
     // Confirm the emulator is really gone before deleting the tree: unlinking it
     // under a live emulator leaves a process running with no adb left to kill it.
-    stop_emulator(&s).with_context(|| {
-        format!(
-            "nothing was removed — once no emulator runs, you can also delete {} yourself",
-            cfg.home.display()
-        )
-    })?;
+    // Any other one may run on this tree too, so none may be left.
+    emulator_device(cfg)
+        .and_then(|e| stop_emulator(&e))
+        .and_then(|_| provision::require_stopped(&s))
+        .with_context(|| {
+            format!(
+                "nothing was removed — once no emulator runs, you can also delete {} yourself",
+                cfg.home.display()
+            )
+        })?;
     let _ = s.adb_try(&["kill-server"]);
     fs::remove_dir_all(&cfg.home)
         .with_context(|| format!("failed to remove {}", cfg.home.display()))?;
@@ -1087,7 +1108,7 @@ fn legacy_residue(dir: &Path) -> Result<Option<Vec<String>>> {
 /// `andro logcat` — stream adb logcat. `--clear` empties the buffer first;
 /// `--dump` grabs the current buffer once and exits (CI-friendly).
 pub fn logcat(cfg: &Config, dump: bool, clear: bool) -> Result<()> {
-    let s = sdk(cfg);
+    let s = device(cfg)?;
     if clear {
         clear_log(&s);
     }

@@ -82,6 +82,7 @@ permissions pre-granted (`adb -g`).
 
 | Flag | Default | Meaning |
 |------|---------|---------|
+| `-s`, `--serial <S>` | `$ANDROID_SERIAL`, else the only device | Act on this attached device (see [Choosing a device](#choosing-a-device)). |
 | `--tv` | off | Use the Android TV profile (leanback). |
 | `--profile <P>` | `phone` | Form factor: `phone` or `tv` (shorthand for `--tv`). |
 | `--playstore` | off | Use a Play Store image (`google_apis_playstore`); phone only. |
@@ -95,6 +96,33 @@ permissions pre-granted (`adb -g`).
 
 `run`/`install` flags: `--downgrade` (allow an older version, `adb -d`).
 `run` also takes `--no-launch` (install only) and `--clean-after` (tear down afterwards).
+
+### Choosing a device
+
+With a phone and an emulator attached, name the one you mean by its serial, as with
+`adb`. `-s` wins over `ANDROID_SERIAL`, and an address (`192.168.1.5:5555`) or an
+mDNS name works too:
+
+```sh
+andro -s R58M123ABC clear com.example.app
+ANDROID_SERIAL=emulator-5554 andro screenshot
+andro -s R58M123ABC run app.apk     # installs on that device, boots nothing
+```
+
+- **Several devices and no choice**: the command stops, does nothing and lists the
+  serials. With a single device attached, that one is used, a phone included.
+- **A serial that is unknown, `offline` or `unauthorized`** is an error before
+  anything is done.
+- `up`, `run`, `install`, `launch`, `wait`, `status`, `stop` and `clean` are about the
+  **emulator** unless you name a device: a phone next to it is never touched, and only
+  a second emulator makes them ask. `status`, `stop` and `clean` accept an emulator
+  only.
+- `autoclean` works on files, not on a device: it refuses `-s` and ignores
+  `ANDROID_SERIAL`.
+
+andro has its own adb server ([why](#self-contained--nothing-left-behind)): a phone
+asks you to trust andro's key, and a network device has to be connected to that
+server, while it runs: `~/.andro/sdk/platform-tools/adb -P 5577 connect <address>`.
 
 ### Config file
 

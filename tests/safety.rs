@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_andro");
 const NONE_ATTACHED: &str = "devices) echo 'List of devices attached';;";
 const ONLINE: &str = r"devices) printf 'List of devices attached\nemulator-5554\tdevice\n';; 'emu avd name') printf 'andro\nOK\n';;";
+/// Lists the emulator once andro has started it (see `EMULATOR`).
+const ONCE_STARTED: &str = r"devices) echo 'List of devices attached'; [ ! -e started ] || printf 'emulator-5554\tdevice\n';;";
+/// An emulator that attaches at once. Every tool runs in the sandbox root.
+const EMULATOR: &str = ": > started";
 const BOOTED: &str = "'shell getprop sys.boot_completed') echo 1;; \
                       'shell cmd package list packages') echo package:android;;";
 
@@ -69,7 +73,7 @@ impl Sandbox {
     /// Everything `up` needs to find in place, short of an AVD.
     fn provisioned(&self, avdmanager: &str) {
         self.tool("jdk/Contents/Home/bin/java", "exit 0");
-        self.tool("sdk/emulator/emulator", "exit 0");
+        self.tool("sdk/emulator/emulator", EMULATOR);
         self.tool("sdk/cmdline-tools/latest/bin/sdkmanager", "exit 0");
         self.tool("sdk/cmdline-tools/latest/bin/avdmanager", avdmanager);
         fs::create_dir_all(self.home().join("sdk").join(image())).unwrap();
@@ -92,6 +96,7 @@ impl Sandbox {
             .arg(self.home())
             .args(args)
             .env("HOME", self.root.join("user"))
+            .env_remove("ANDROID_SERIAL")
             .current_dir(&self.root)
             .output()
             .expect("run andro")
@@ -382,14 +387,15 @@ fn a_live_emulator_process_blocks_cleanup_when_adb_lists_none() {
 #[test]
 fn stop_and_clean_fail_when_adb_stops_answering() {
     let b = Sandbox::new("stop");
-    let once = r#"devices) [ -e "$0.asked" ] && exit 1; : > "$0.asked"
-printf 'List of devices attached\nemulator-5554\tdevice\n';; *) exit 1;;"#;
-    b.adb(once);
+    let until_killed = r#"devices) [ -e "$0.killed" ] && exit 1
+printf 'List of devices attached\nemulator-5554\tdevice\n';;
+'emu kill') : > "$0.killed"; exit 1;; *) exit 1;;"#;
+    b.adb(until_killed);
     let out = b.andro(&["stop"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(!text(&out).contains("⏹"), "{}", text(&out));
 
-    fs::remove_file(b.home().join("sdk/platform-tools/adb.asked")).unwrap();
+    fs::remove_file(b.home().join("sdk/platform-tools/adb.killed")).unwrap();
     let out = b.andro(&["clean", "--yes"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(b.home().join("sdk").exists());
@@ -452,11 +458,7 @@ fn a_failed_replacement_keeps_the_avd() {
 #[test]
 fn a_replacement_that_works_takes_the_place_of_the_old_avd() {
     let b = Sandbox::new("replace-ok");
-    // Attached and booted once the AVD is the new one, so `up` has nothing to boot.
-    b.adb(&format!(
-        "'emu avd name') exit 1;; {} {BOOTED}",
-        r"devices) echo 'List of devices attached';;"
-    ));
+    b.adb(&format!("'emu avd name') exit 1;; {ONCE_STARTED} {BOOTED}"));
     b.provisioned(AVDMANAGER);
     b.avd("pixel");
     let out = b.andro(&["--device", "pixel_7", "up"]);
@@ -477,9 +479,7 @@ fn a_replacement_that_works_takes_the_place_of_the_old_avd() {
 #[test]
 fn an_interrupted_replacement_is_undone() {
     let b = Sandbox::new("replace-cut");
-    b.adb(&format!(
-        "{NONE_ATTACHED} 'emu avd name') exit 1;; {BOOTED}"
-    ));
+    b.adb(&format!("{ONCE_STARTED} 'emu avd name') exit 1;; {BOOTED}"));
     b.provisioned(AVDMANAGER);
     b.avd("pixel");
     let avd = b.home().join("avd");
@@ -493,6 +493,7 @@ fn an_interrupted_replacement_is_undone() {
     assert!(!avd.join("andro.avd.previous").exists());
 
     // Cut between the two renames: the directory in place is still the old one.
+    let _ = fs::remove_file(b.root.join("started"));
     fs::rename(avd.join("andro.ini"), avd.join("andro.ini.previous")).unwrap();
     let out = b.andro(&["up"]);
     assert!(out.status.success(), "{}", text(&out));
@@ -654,4 +655,377 @@ fn the_readme_configuration_works_as_printed() {
         "{shown}"
     );
     assert!(shown.contains("device: tv_4k"), "{shown}");
+}
+
+// ---- which device a command reaches --------------------------------------------
+
+const PHONE: &str = "R58M123ABC";
+const EMU: &str = "emulator-5554";
+
+impl Sandbox {
+    /// An adb that takes a serial like the real one: `ANDROID_SERIAL`, else the only
+    /// device (the only emulator for `emu`). `calls` gets what reached a device, as
+    /// `serial|command line`. `devices` is the list; `next-devices` replaces it once
+    /// it has been read.
+    fn fleet(&self, devices: &[(&str, &str)]) {
+        self.attach("devices", devices);
+        fs::write(self.root.join("avd-name"), "andro\nOK\n").unwrap();
+        self.tool(
+            "sdk/platform-tools/adb",
+            r#"if [ "$1" = devices ]; then
+  cat devices; [ ! -e next-devices ] || mv next-devices devices; exit 0
+fi
+all=$(cut -sf1 devices)
+[ "$1" != emu ] || all=$(printf '%s\n' "$all" | grep '^emulator-')
+at=${ANDROID_SERIAL:-$all}
+case "$at" in ''|*'
+'*) echo 'adb: no device, or more than one' >&2; exit 1;; esac
+printf '%s\n' "$all" | grep -qxF -- "$at" || { echo "adb: device '$at' not found" >&2; exit 1; }
+echo "$at|$*" >> calls
+case "$*" in
+'emu avd name') cat avd-name;;
+'emu kill') grep -vF "$at	" devices > left; mv left devices;;
+'shell getprop sys.boot_completed') echo 1;;
+'shell cmd package list packages'|'shell pm list packages'*) echo package:com.x;;
+'shell cmd package resolve-activity'*) echo com.x/.Main;;
+'shell pm clear'*) echo Success;;
+'shell pidof'*) echo 7;;
+'shell dumpsys package packages') printf 'Package [com.x] (1):\nlastUpdateTime=2026-01-01 00:00:00\n';;
+*instrument*) echo 'OK (1 test)';;
+'exec-out screencap -p') printf '\211PNG\r\n\032\n....IEND\256\102\140\202';;
+pull*) echo clip > "$3";;
+esac"#,
+        );
+    }
+
+    fn attach(&self, file: &str, devices: &[(&str, &str)]) {
+        let mut list = "List of devices attached\n".to_string();
+        for (serial, state) in devices {
+            list += &format!("{serial}\t{state}\n");
+        }
+        fs::write(self.root.join(file), list).unwrap();
+    }
+
+    fn andro_env(&self, serial: &str, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .arg("--home")
+            .arg(self.home())
+            .args(args)
+            .env("HOME", self.root.join("user"))
+            .env("ANDROID_SERIAL", serial)
+            .current_dir(&self.root)
+            .output()
+            .expect("run andro")
+    }
+
+    /// What reached a device since the last time.
+    fn calls(&self) -> Vec<String> {
+        let path = self.root.join("calls");
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let _ = fs::remove_file(path);
+        text.lines().map(str::to_string).collect()
+    }
+}
+
+/// Every command that acts on whatever device is attached.
+const DEVICE_COMMANDS: [&[&str]; 14] = [
+    &["uninstall", "com.x"],
+    &["clear", "com.x"],
+    &["list"],
+    &["open", "myapp://x"],
+    &["screenshot"],
+    &["record", "--time", "1"],
+    &["shell", "id"],
+    &["applog", "com.x"],
+    &["logcat", "--dump"],
+    &["logcat", "--clear"],
+    &["push", "devices", "/sdcard/x"],
+    &["pull", "/sdcard/x", "pulled"],
+    &["reverse", "8081"],
+    &["test", "com.x"],
+];
+
+fn only_reached(calls: &[String], serial: &str) -> bool {
+    !calls.is_empty() && calls.iter().all(|c| c.starts_with(&format!("{serial}|")))
+}
+
+#[test]
+fn several_devices_and_no_choice_stop_every_command() {
+    let b = Sandbox::new("several");
+    // One that cannot be used counts: it may be the one the user means.
+    for state in ["device", "offline", "unauthorized"] {
+        b.fleet(&[(EMU, "device"), (PHONE, state)]);
+        for args in DEVICE_COMMANDS {
+            let out = b.andro(args);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {}", text(&out));
+            for word in [EMU, PHONE, state, "-s <serial>", "ANDROID_SERIAL"] {
+                assert!(text(&out).contains(word), "{args:?}: {}", text(&out));
+            }
+            assert_eq!(b.calls(), Vec::<String>::new(), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn a_named_device_gets_every_command_and_no_other_does() {
+    let b = Sandbox::new("named");
+    b.fleet(&[(EMU, "device"), (PHONE, "device")]);
+    b.file("app.apk");
+    b.file("app.aab");
+    b.file("home/bundletool.jar");
+    // bundletool finds the device by itself, with the same variable.
+    b.tool(
+        "jdk/Contents/Home/bin/java",
+        r#"echo "$ANDROID_SERIAL|$3" >> calls
+[ "$3" != extract-apks ] || for a; do case "$a" in --output-dir=*) : > "${a#*=}/base.apk";; esac; done"#,
+    );
+    // Nothing is provisioned here: a named device is there already.
+    let ready: [&[&str]; 6] = [
+        &["run", "app.apk"],
+        &["install", "app.apk"],
+        &["install", "app.aab"],
+        &["launch", "com.x"],
+        &["wait", "--timeout", "1"],
+        &["up"],
+    ];
+    for args in DEVICE_COMMANDS.into_iter().chain(ready) {
+        let named = [&["-s", PHONE][..], args].concat();
+        let out = b.andro(&named);
+        assert!(out.status.success(), "{named:?}: {}", text(&out));
+        let calls = b.calls();
+        assert!(only_reached(&calls, PHONE), "{named:?}: {calls:?}");
+
+        let out = b.andro_env(PHONE, args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+        let calls = b.calls();
+        assert!(only_reached(&calls, PHONE), "{args:?}: {calls:?}");
+    }
+    // The option wins, wherever it is; an empty variable is no choice.
+    b.andro_env(PHONE, &["clear", "com.x", "--serial", EMU]);
+    assert!(only_reached(&b.calls(), EMU));
+    let out = b.andro_env("", &["clear", "com.x"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    // After the first word of a device command line, `-s` belongs to that command.
+    b.andro(&["-s", EMU, "shell", "getprop", "-s", "x"]);
+    assert_eq!(b.calls(), [format!("{EMU}|shell getprop -s x")]);
+}
+
+#[test]
+fn a_serial_can_be_an_address_or_an_mdns_name() {
+    let b = Sandbox::new("shapes");
+    for serial in [
+        "192.168.1.5:5555",
+        "[fe80::1]:5555",
+        "adb-R58M-vWgJpq (2)._adb-tls-connect._tcp",
+        "x;touch owned;$(touch owned)'\"`",
+    ] {
+        b.fleet(&[(EMU, "device"), (serial, "device")]);
+        for args in [&["clear", "com.x"][..], &["shell", "id"]] {
+            let out = b.andro(&[&["-s", serial][..], args].concat());
+            assert!(out.status.success(), "{serial}: {}", text(&out));
+            let calls = b.calls();
+            assert!(only_reached(&calls, serial), "{serial}: {calls:?}");
+        }
+        assert!(!b.root.join("owned").exists());
+    }
+}
+
+#[test]
+fn a_device_that_cannot_be_used_is_refused_before_anything() {
+    let b = Sandbox::new("unusable");
+    b.file("app.apk");
+    b.fleet(&[
+        ("emulator-5554", "device"),
+        ("emulator-5556", "offline"),
+        ("R58M1", "unauthorized"),
+        ("twin", "device"),
+        ("twin", "device"),
+    ]);
+    for serial in ["emulator-5556", "emulator-5558", "R58M1", "R58", "twin", ""] {
+        for args in [
+            &["clear", "com.x"][..],
+            &["uninstall", "com.x"],
+            &["list"],
+            &["run", "app.apk"],
+            &["up"],
+            &["wait"],
+            &["status"],
+            &["stop"],
+            &["clean", "--yes"],
+        ] {
+            let mut outs = vec![b.andro(&[&["-s", serial][..], args].concat())];
+            if !serial.is_empty() {
+                outs.push(b.andro_env(serial, args));
+            }
+            for out in outs {
+                assert_eq!(
+                    out.status.code(),
+                    Some(1),
+                    "{serial} {args:?}: {}",
+                    text(&out)
+                );
+                assert!(text(&out).contains(serial), "{args:?}: {}", text(&out));
+            }
+            assert_eq!(b.calls(), Vec::<String>::new(), "{serial} {args:?}");
+            assert!(b.home().join("sdk").exists());
+        }
+    }
+    // An empty `-s "$UNSET"` does not fall back to the only device either.
+    b.fleet(&[(PHONE, "device")]);
+    let out = b.andro(&["-s", "", "clear", "com.x"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(b.calls(), Vec::<String>::new());
+}
+
+/// The only device may change between the check and the command.
+#[test]
+fn a_device_that_takes_the_place_of_the_chosen_one_is_not_reached() {
+    let b = Sandbox::new("swap");
+    b.fleet(&[(EMU, "device")]);
+    b.attach("next-devices", &[(PHONE, "device")]);
+    let out = b.andro(&["clear", "com.x"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(b.calls(), Vec::<String>::new());
+}
+
+/// adb's server may have just started: the phone is listed, the emulator not yet.
+#[test]
+fn a_phone_does_not_stand_in_for_an_emulator_that_runs() {
+    let b = Sandbox::new("stand-in");
+    b.fleet(&[(PHONE, "device")]);
+    let lock = b.file("home/avd/andro.avd/hardware-qemu.ini.lock");
+    b.tool("sdk/emulator/qemu-stand-in", "read _");
+    let mut child = Command::new(b.home().join("sdk/emulator/qemu-stand-in"))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    fs::write(&lock, child.id().to_string()).unwrap();
+    let clear = b.andro(&["clear", "com.x"]);
+    let calls = b.calls();
+    let status = b.andro(&["status"]);
+    let asked = b.calls();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(clear.status.code(), Some(1), "{}", text(&clear));
+    assert_eq!(calls, Vec::<String>::new());
+    // There, but not booted as far as anyone knows.
+    assert_eq!(status.status.code(), Some(2), "{}", text(&status));
+    assert_eq!(asked, Vec::<String>::new());
+}
+
+#[test]
+fn run_boots_the_emulator_next_to_a_phone() {
+    let b = Sandbox::new("beside");
+    b.file("app.apk");
+    b.fleet(&[(PHONE, "device")]);
+    b.provisioned("exit 0");
+    b.avd("pixel");
+    b.tool(
+        "sdk/emulator/emulator",
+        r"printf 'emulator-5554\tdevice\n' >> devices",
+    );
+    // First with the emulator to boot, then with both attached.
+    for _ in 0..2 {
+        let out = b.andro(&["run", "app.apk"]);
+        assert!(out.status.success(), "{}", text(&out));
+        let calls = b.calls();
+        assert!(only_reached(&calls, EMU), "{calls:?}");
+        assert!(calls.iter().any(|c| c.contains("|install ")), "{calls:?}");
+    }
+}
+
+#[test]
+fn a_phone_does_not_blur_what_is_known_of_the_emulator() {
+    let b = Sandbox::new("lifecycle");
+    b.fleet(&[(PHONE, "device"), (EMU, "device")]);
+    let out = b.andro(&["status"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let out = b.andro(&["wait", "--timeout", "1"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let calls = b.calls();
+    assert!(only_reached(&calls, EMU), "{calls:?}");
+
+    for args in [&["status"][..], &["stop"], &["clean", "--yes"]] {
+        let out = b.andro_env(PHONE, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", text(&out));
+        assert!(text(&out).contains("not an emulator"), "{}", text(&out));
+        assert_eq!(b.calls(), Vec::<String>::new(), "{args:?}");
+    }
+    b.file("app.apk");
+    let out = b.andro(&["-s", PHONE, "run", "app.apk", "--clean-after"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(b.calls(), Vec::<String>::new(), "installed before refusing");
+
+    let out = b.andro(&["stop"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(b.calls(), [format!("{EMU}|emu kill")]);
+    let out = b.andro(&["status"]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+}
+
+#[test]
+fn stop_and_clean_do_not_choose_between_two_emulators() {
+    let b = Sandbox::new("two-emulators");
+    let other = "emulator-5556";
+    let fleet = [(EMU, "device"), (other, "device")];
+    b.fleet(&fleet);
+    for args in [
+        &["stop"][..],
+        &["clean", "--yes"],
+        &["status"],
+        &["wait"],
+        &["up"],
+    ] {
+        let out = b.andro(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", text(&out));
+        for word in [EMU, other, "-s <serial>"] {
+            assert!(text(&out).contains(word), "{args:?}: {}", text(&out));
+        }
+        assert_eq!(b.calls(), Vec::<String>::new(), "{args:?}");
+    }
+    let out = b.andro(&["-s", other, "stop"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(b.calls(), [format!("{other}|emu kill")]);
+
+    // The one that is left may run on this home.
+    b.fleet(&fleet);
+    let out = b.andro(&["-s", other, "clean", "--yes"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(b.home().join("sdk").exists());
+    let out = b.andro(&["-s", EMU, "clean", "--yes"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!b.home().exists());
+}
+
+#[test]
+fn a_named_emulator_must_still_fit_the_profile() {
+    let b = Sandbox::new("profile");
+    b.file("app.apk");
+    b.fleet(&[(EMU, "device"), (PHONE, "device")]);
+    let install = ["-s", EMU, "install", "app.apk"];
+    fs::write(b.root.join("avd-name"), "andro-tv\nOK\n").unwrap();
+    let out = b.andro(&install);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(!b.calls().iter().any(|c| c.contains("|install ")));
+    // One andro did not create has no profile to fit.
+    fs::write(b.root.join("avd-name"), "Pixel_9\nOK\n").unwrap();
+    let out = b.andro(&install);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(b.calls().iter().any(|c| c.contains("|install ")));
+}
+
+/// It would reset andro's AVDs, whatever device was named.
+#[test]
+fn autoclean_takes_no_device() {
+    let b = Sandbox::new("autoclean-serial");
+    b.fleet(&[(PHONE, "device")]);
+    b.avd("pixel");
+    let data = b.home().join("avd/andro.avd/userdata-qemu.img.qcow2");
+    let out = b.andro(&["-s", PHONE, "autoclean", "--reset", "--yes"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(data.exists());
+    // The variable is there for other tools.
+    let out = b.andro_env(PHONE, &["autoclean", "--reset", "--yes"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!data.exists());
 }

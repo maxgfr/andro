@@ -16,6 +16,9 @@ use andro::sdk::Profile;
     about = "Run Android apps from the macOS command line on a disposable, self-contained emulator"
 )]
 struct Cli {
+    /// Act on this attached device (default: $ANDROID_SERIAL, else the only one)
+    #[arg(short, long, global = true)]
+    serial: Option<String>,
     /// Android API level (default: latest, 36)
     #[arg(long, global = true)]
     api: Option<u32>,
@@ -258,7 +261,7 @@ fn build_config(cli: &Cli) -> Result<Config> {
         cores: cli.cores.or(file.cores),
         memory: cli.memory.or(file.memory),
     };
-    Ok(Config::build(
+    let mut cfg = Config::build(
         home,
         api,
         profile,
@@ -266,7 +269,15 @@ fn build_config(cli: &Cli) -> Result<Config> {
         cli.device.clone().or(file.device),
         std::env::consts::ARCH,
         boot,
-    ))
+    );
+    // Like adb: `-s` wins, and an empty variable is no choice. An empty `-s` is
+    // one (`-s "$UNSET"`) and matches no device.
+    cfg.serial = cli.serial.clone().or_else(|| {
+        std::env::var_os("ANDROID_SERIAL")
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_string_lossy().into_owned())
+    });
+    Ok(cfg)
 }
 
 fn main() -> Result<()> {
@@ -275,6 +286,9 @@ fn main() -> Result<()> {
     if let Command::Completions { shell } = &cli.command {
         clap_complete::generate(*shell, &mut Cli::command(), "andro", &mut std::io::stdout());
         return Ok(());
+    }
+    if cli.serial.is_some() && matches!(cli.command, Command::Autoclean { .. }) {
+        bail!("autoclean works on the files in andro's home, not on a device — drop --serial");
     }
     let cfg = build_config(&cli)?;
     match &cli.command {

@@ -64,16 +64,37 @@ pub fn boot_completed(getprop_output: &str) -> bool {
     getprop_output.trim() == "1"
 }
 
-/// The state adb gives each attached emulator (`device`, `offline`, …), read from
-/// `adb devices`. Other devices are ignored. `None` when the text is not a device
-/// list at all: that says nothing about what is running.
-pub fn emulator_states(adb_devices: &str) -> Option<Vec<String>> {
-    let states: Vec<String> = adb_devices
+/// A line of `adb devices`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    pub serial: String,
+    /// `device` when it answers, else `offline`, `unauthorized`, …
+    pub state: String,
+}
+
+impl Device {
+    pub fn is_emulator(&self) -> bool {
+        self.serial.starts_with("emulator-")
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.state == "device"
+    }
+}
+
+/// The attached devices, read from `adb devices`. A tab ends the serial: an mDNS
+/// name can hold spaces (`adb-R58-x (2)._adb-tls-connect._tcp`). `None` when the
+/// text is not a device list at all: that says nothing about what is running.
+pub fn parse_devices(adb_devices: &str) -> Option<Vec<Device>> {
+    let devices: Vec<Device> = adb_devices
         .lines()
-        .filter(|l| l.trim_start().starts_with("emulator-"))
-        .map(|l| l.split_whitespace().nth(1).unwrap_or("unknown").to_string())
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(serial, state)| Device {
+            serial: serial.to_string(),
+            state: state.trim().to_string(),
+        })
         .collect();
-    (!states.is_empty() || adb_devices.contains("List of devices")).then_some(states)
+    (!devices.is_empty() || adb_devices.contains("List of devices")).then_some(devices)
 }
 
 /// True for a whole PNG: the signature, and the chunk that ends every PNG.
@@ -754,12 +775,30 @@ Packages:
     }
 
     #[test]
-    fn emulator_states_reads_every_state_and_refuses_what_is_no_list() {
-        let list = "List of devices attached\nemulator-5554\toffline\nR58\tdevice\n";
-        assert_eq!(emulator_states(list), Some(vec!["offline".to_string()]));
-        assert_eq!(emulator_states("List of devices attached\n"), Some(vec![]));
-        assert_eq!(emulator_states(""), None);
-        assert_eq!(emulator_states("error: cannot connect to daemon"), None);
+    fn parse_devices_reads_every_state_and_refuses_what_is_no_list() {
+        let list = "List of devices attached\nemulator-5554\toffline\n10.0.0.2:5555\tdevice\n\
+                    adb-R58-x (2)._adb-tls-connect._tcp\tno permissions (user in plugdev group)\n";
+        let devices = parse_devices(list).unwrap();
+        let read: Vec<_> = devices
+            .iter()
+            .map(|d| (d.serial.as_str(), d.state.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("emulator-5554", "offline"),
+                ("10.0.0.2:5555", "device"),
+                (
+                    "adb-R58-x (2)._adb-tls-connect._tcp",
+                    "no permissions (user in plugdev group)"
+                ),
+            ]
+        );
+        assert!(devices[0].is_emulator() && !devices[0].is_online());
+        assert!(!devices[1].is_emulator() && devices[1].is_online());
+        assert_eq!(parse_devices("List of devices attached\n"), Some(vec![]));
+        assert_eq!(parse_devices(""), None);
+        assert_eq!(parse_devices("error: cannot connect to daemon"), None);
     }
 
     #[test]

@@ -9,11 +9,11 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::Config;
-use crate::emulator;
-use crate::sdk::{self, Sdk};
+use crate::emulator::{self, Device};
+use crate::sdk::{self, Profile, Sdk};
 
 const CMDLINE_TOOLS_URL_DEFAULT: &str =
     "https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip";
@@ -41,9 +41,15 @@ fn download(url: &str, dest: &Path) -> Result<()> {
     fs::rename(&part, dest).with_context(|| format!("download {url}"))
 }
 
-/// Run the whole chain: JDK → SDK → AVD → boot.
-pub fn up(sdk: &Sdk, cfg: &Config) -> Result<()> {
-    check_running_profile(sdk, cfg)?;
+/// Run the whole chain: JDK → SDK → AVD → boot, and aim at that emulator. A device
+/// the user named is there already: only wait for it.
+pub fn up(sdk: &Sdk, cfg: &Config) -> Result<Sdk> {
+    if cfg.serial.is_some() {
+        let device = on_device(sdk, cfg)?;
+        check_running_profile(&device, cfg)?;
+        return wait_ready(&device, BOOT_TIMEOUT, false);
+    }
+    check_running_profile(&on_emulator(sdk, cfg)?, cfg)?;
     ensure_jdk(sdk, std::env::consts::ARCH)?;
     ensure_sdk(sdk, &cfg.image())?;
     ensure_avd(sdk, cfg)?;
@@ -307,6 +313,101 @@ fn create_avd(sdk: &Sdk, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// The devices attached to andro's adb server. Without an adb there are none.
+fn devices(sdk: &Sdk) -> Result<Vec<Device>> {
+    if !sdk.adb().exists() {
+        return Ok(Vec::new());
+    }
+    let out = sdk.adb_capture(&["devices"])?;
+    emulator::parse_devices(&out).context("`adb devices` listed nothing")
+}
+
+/// Aim at the device the user named, or at the only one attached.
+///
+/// Decided once, before the command does anything: every adb call then names that
+/// serial, so a device plugged in or out meanwhile cannot take its place.
+pub fn on_device(sdk: &Sdk, cfg: &Config) -> Result<Sdk> {
+    if let Some(serial) = &cfg.serial {
+        return on_named(sdk, serial);
+    }
+    match devices(sdk).as_deref() {
+        // adb may not have found the emulator yet: a phone is then not the only one.
+        Ok([one]) if !one.is_emulator() && avd_holder(sdk).is_some() => bail!(
+            "the emulator runs but is not attached to adb yet — wait for it, or choose a \
+             device with `-s <serial>` or ANDROID_SERIAL:{}",
+            listing(std::slice::from_ref(one))
+        ),
+        Ok([one]) => Ok(sdk.aimed_at(&one.serial)),
+        Ok(several @ [_, _, ..]) => Err(ambiguous(several)),
+        // The command gets adb's own error, and adb does not choose among several.
+        Ok([]) | Err(_) => Ok(sdk.clone()),
+    }
+}
+
+/// Like [`on_device`] for what only an emulator can do: other devices do not count.
+/// Aims at none when no emulator is attached, or when adb does not answer.
+pub fn on_emulator(sdk: &Sdk, cfg: &Config) -> Result<Sdk> {
+    if let Some(serial) = &cfg.serial {
+        if !serial.starts_with("emulator-") {
+            bail!("'{serial}' (from -s or ANDROID_SERIAL) is not an emulator");
+        }
+        return on_named(sdk, serial);
+    }
+    Ok(attached_emulator(sdk)?.unwrap_or_else(|| sdk.clone()))
+}
+
+/// The attached emulator, in whatever state. Several are an error.
+fn attached_emulator(sdk: &Sdk) -> Result<Option<Sdk>> {
+    let mut found = devices(sdk).unwrap_or_default();
+    found.retain(Device::is_emulator);
+    match &found[..] {
+        [] => Ok(None),
+        [one] => Ok(Some(sdk.aimed_at(&one.serial))),
+        several => Err(ambiguous(several)),
+    }
+}
+
+fn on_named(sdk: &Sdk, serial: &str) -> Result<Sdk> {
+    if !sdk.adb().exists() {
+        bail!(
+            "no adb in {} yet to reach '{serial}' — run `andro up` once without -s and \
+             ANDROID_SERIAL",
+            sdk.home().display()
+        );
+    }
+    let all = devices(sdk).with_context(|| format!("could not look for '{serial}'"))?;
+    let named: Vec<&Device> = all.iter().filter(|d| d.serial == serial).collect();
+    match named[..] {
+        [one] if one.is_online() => Ok(sdk.aimed_at(serial)),
+        [one] => bail!(
+            "'{serial}' (from -s or ANDROID_SERIAL) cannot be used: adb sees it as {}",
+            one.state
+        ),
+        [] => bail!(
+            "'{serial}' (from -s or ANDROID_SERIAL) is not attached. Attached devices:{}",
+            listing(&all)
+        ),
+        _ => bail!("several devices have the serial '{serial}'"),
+    }
+}
+
+fn ambiguous(devices: &[Device]) -> anyhow::Error {
+    anyhow!(
+        "several devices are attached — choose one with `-s <serial>` or ANDROID_SERIAL:{}",
+        listing(devices)
+    )
+}
+
+fn listing(devices: &[Device]) -> String {
+    if devices.is_empty() {
+        return " none".into();
+    }
+    devices
+        .iter()
+        .map(|d| format!("\n  {:<24} {}", d.serial, d.state))
+        .collect()
+}
+
 /// What andro knows about the emulator.
 #[derive(Debug, PartialEq, Eq)]
 pub enum EmulatorState {
@@ -320,22 +421,26 @@ pub enum EmulatorState {
 }
 
 /// Ask adb which emulators are attached, then check that no emulator process
-/// still holds one of andro's AVDs. Without an adb andro never started any.
+/// still holds one of andro's AVDs. Without an adb andro never started any. An
+/// `sdk` aimed at one emulator asks about that one only.
 pub fn emulator_state(sdk: &Sdk) -> EmulatorState {
-    if sdk.adb().exists() {
-        let states = match sdk.adb_capture(&["devices"]) {
-            Ok(out) => match emulator::emulator_states(&out) {
-                Some(states) => states,
-                None => return EmulatorState::Unknown("`adb devices` listed nothing".into()),
-            },
-            Err(e) => return EmulatorState::Unknown(format!("{e:#}")),
-        };
-        if states.iter().any(|s| s == "device") {
-            return EmulatorState::Online;
-        }
-        if let Some(state) = states.first() {
-            return EmulatorState::Unreachable(format!("adb sees it as {state}"));
-        }
+    let mut attached = match devices(sdk) {
+        Ok(devices) => devices,
+        Err(e) => return EmulatorState::Unknown(format!("{e:#}")),
+    };
+    attached.retain(Device::is_emulator);
+    let (asked, others): (Vec<_>, Vec<_>) = attached
+        .into_iter()
+        .partition(|d| sdk.serial().is_none_or(|s| s == d.serial));
+    if asked.iter().any(Device::is_online) {
+        return EmulatorState::Online;
+    }
+    if let Some(one) = asked.first() {
+        return EmulatorState::Unreachable(format!("adb sees it as {}", one.state));
+    }
+    if !others.is_empty() {
+        // The process that holds an AVD may be one of these: it proves nothing.
+        return EmulatorState::Stopped;
     }
     match avd_holder(sdk) {
         Some(pid) => EmulatorState::Unreachable(format!("process {pid} still holds its AVD")),
@@ -400,11 +505,14 @@ pub fn running_avd_name(sdk: &Sdk) -> Option<String> {
 /// `boot` short-circuits on `is_booted`, which only asks "is *something*
 /// booted?". With `andro-tv` up, a plain `andro run app.apk` would happily
 /// install and launch the phone app on the TV emulator. andro runs one emulator
-/// at a time, so the honest answer is to stop first.
+/// at a time, so the honest answer is to stop first. An emulator andro did not
+/// create is the user's choice when it was named.
 fn check_running_profile(sdk: &Sdk, cfg: &Config) -> Result<()> {
     let want = cfg.profile.avd_name();
+    let andros = [Profile::Phone, Profile::Tv].map(Profile::avd_name);
     if let Some(running) = running_avd_name(sdk)
         && running != want
+        && (cfg.serial.is_none() || andros.contains(&running.as_str()))
     {
         bail!(
             "emulator '{running}' is running but profile {:?} (AVD '{want}') was requested — \
@@ -415,10 +523,13 @@ fn check_running_profile(sdk: &Sdk, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn boot(sdk: &Sdk, cfg: &Config) -> Result<()> {
-    check_running_profile(sdk, cfg)?;
-    if is_booted(sdk) {
-        return wait_for_package_manager(sdk, Instant::now(), BOOT_TIMEOUT);
+/// Boot andro's emulator unless it runs already, and aim at it.
+pub fn boot(sdk: &Sdk, cfg: &Config) -> Result<Sdk> {
+    let running = on_emulator(sdk, cfg)?;
+    check_running_profile(&running, cfg)?;
+    if running.serial().is_some() && is_booted(&running) {
+        wait_for_package_manager(&running, Instant::now(), BOOT_TIMEOUT)?;
+        return Ok(running);
     }
     let mut child: Option<Child> = None;
     let state = emulator_state(sdk);
@@ -507,9 +618,9 @@ fn clear_stale_locks(sdk: &Sdk, cfg: &Config) {
 
 /// Block until the emulator is ready: `sys.boot_completed` → (unless `boot_only`)
 /// PackageManager answers. `timeout` covers both, and running out of it is an
-/// error. Does NOT boot — waits on whatever
-/// is currently running. Exposed for `andro wait`.
-pub fn wait_ready(sdk: &Sdk, timeout: Duration, boot_only: bool) -> Result<()> {
+/// error. Does NOT boot — waits for the device `sdk` is aimed at, else for the
+/// emulator, and aims at it. Exposed for `andro wait`.
+pub fn wait_ready(sdk: &Sdk, timeout: Duration, boot_only: bool) -> Result<Sdk> {
     wait_ready_with(sdk, timeout, boot_only, None)
 }
 
@@ -524,15 +635,22 @@ fn wait_ready_with(
     timeout: Duration,
     boot_only: bool,
     mut child: Option<&mut Child>,
-) -> Result<()> {
+) -> Result<Sdk> {
     let start = Instant::now();
     loop {
-        if is_booted(sdk) {
-            eprintln!("✅ emulator booted");
+        // An emulator only has a serial once it is attached.
+        let device = match sdk.serial() {
+            Some(_) => Some(sdk.clone()),
+            None => attached_emulator(sdk)?,
+        };
+        if let Some(device) = device
+            && is_booted(&device)
+        {
+            eprintln!("✅ {} booted", name(&device));
             if !boot_only {
-                wait_for_package_manager(sdk, start, timeout)?;
+                wait_for_package_manager(&device, start, timeout)?;
             }
-            return Ok(());
+            return Ok(device);
         }
         // A crashed emulator (bad AVD, missing image, KVM/HVF trouble) would
         // otherwise keep us polling for the full timeout. Only a non-zero exit
@@ -552,11 +670,16 @@ fn wait_ready_with(
         }
         if !pause(start, timeout) {
             bail!(
-                "emulator did not become ready within {}s",
+                "{} did not become ready within {}s",
+                name(sdk),
                 timeout.as_secs()
             );
         }
     }
+}
+
+fn name(sdk: &Sdk) -> &str {
+    sdk.serial().unwrap_or("emulator")
 }
 
 /// Sleep until the next poll, never past the deadline. False once it is reached.
@@ -598,8 +721,9 @@ fn wait_for_package_manager(sdk: &Sdk, start: Instant, timeout: Duration) -> Res
         }
         if !pause(start, timeout) {
             bail!(
-                "emulator did not become ready within {}s: it booted, but \
+                "{} did not become ready within {}s: it booted, but \
                  PackageManager does not answer",
+                name(sdk),
                 timeout.as_secs()
             );
         }

@@ -104,6 +104,20 @@ fn completions_emit_a_script() {
 }
 
 #[test]
+fn help_and_completions_offer_the_device_option() {
+    for args in [
+        &["--help"][..],
+        &["clear", "--help"],
+        &["completions", "bash"],
+        &["completions", "zsh"],
+    ] {
+        let out = Command::new(BIN).args(args).output().expect("run andro");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("--serial"), "{args:?} misses --serial");
+    }
+}
+
+#[test]
 fn autoclean_dry_run_on_missing_home_is_noop() {
     let out = Command::new(BIN)
         .args(["--home", "/tmp/andro-ac-none-xyz", "autoclean", "--dry-run"])
@@ -124,6 +138,7 @@ fn status_exits_3_when_not_running() {
         .args(["--home"])
         .arg(&home)
         .arg("status")
+        .env_remove("ANDROID_SERIAL")
         .output()
         .expect("run andro");
     assert_eq!(out.status.code(), Some(3));
@@ -162,6 +177,7 @@ am() {{ tool am "$@"; }}; pm() {{ tool pm "$@"; }}; pidof() {{ tool pidof "$@"; 
         .arg("--home")
         .arg(&home)
         .args(args)
+        .env_remove("ANDROID_SERIAL")
         .output()
         .expect("run andro");
     let received = std::fs::read_to_string(&log).unwrap_or_default();
@@ -240,6 +256,7 @@ fn wait_times_out_when_nothing_runs() {
         .args(["--home"])
         .arg(&home)
         .args(["wait", "--timeout", "1"])
+        .env_remove("ANDROID_SERIAL")
         .output()
         .expect("run andro");
     let elapsed = start.elapsed();
