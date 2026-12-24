@@ -321,7 +321,7 @@ fn create_avd(sdk: &Sdk, cfg: &Config) -> Result<()> {
 }
 
 /// The devices attached to andro's adb server. Without an adb there are none.
-fn devices(sdk: &Sdk) -> Result<Vec<Device>> {
+pub fn devices(sdk: &Sdk) -> Result<Vec<Device>> {
     if !sdk.adb().exists() {
         return Ok(Vec::new());
     }

@@ -1061,6 +1061,19 @@ fn a_device_that_takes_the_place_of_the_chosen_one_is_not_reached() {
     assert_eq!(b.calls(), Vec::<String>::new());
 }
 
+#[test]
+fn a_device_that_comes_late_loses_nothing() {
+    let b = Sandbox::new("late");
+    for args in [["clear", "com.x"], ["uninstall", "com.x"]] {
+        b.fleet(&[]);
+        b.attach("next-devices", &[(PHONE, "device")]);
+        let out = b.andro(&args);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        assert!(text(&out).contains("no device"), "{}", text(&out));
+        assert_eq!(b.calls(), Vec::<String>::new(), "{args:?}");
+    }
+}
+
 /// adb's server may have just started: the phone is listed, the emulator not yet.
 #[test]
 fn a_phone_does_not_stand_in_for_an_emulator_that_runs() {

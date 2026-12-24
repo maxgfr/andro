@@ -24,6 +24,17 @@ fn device(cfg: &Config) -> Result<Sdk> {
     provision::on_device(&sdk(cfg), cfg)
 }
 
+/// The same for a command that deletes what a device holds: with none attached yet,
+/// adb would run it on the first one to come.
+fn device_to_change(cfg: &Config) -> Result<Sdk> {
+    let s = device(cfg)?;
+    // When nothing can be listed, the command gets adb's own error.
+    if s.serial().is_none() && provision::devices(&s).is_ok() {
+        bail!("no device is attached — nothing was changed");
+    }
+    Ok(s)
+}
+
 /// The same for the commands about the emulator itself.
 fn emulator_device(cfg: &Config) -> Result<Sdk> {
     provision::on_emulator(&sdk(cfg), cfg)
@@ -269,7 +280,7 @@ pub fn launch(cfg: &Config, pkg: &str) -> Result<()> {
 
 /// `andro uninstall <pkg>` — remove an installed app.
 pub fn uninstall(cfg: &Config, pkg: &str) -> Result<()> {
-    let s = device(cfg)?;
+    let s = device_to_change(cfg)?;
     s.adb_capture(&["uninstall", pkg])
         .and_then(|out| reject_failure(&out))
         .with_context(|| format!("failed to uninstall {pkg}"))?;
@@ -335,7 +346,7 @@ fn save(dest: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
 
 /// `andro clear <pkg>` — wipe an app's data (`pm clear`); a fast pristine first-run.
 pub fn clear(cfg: &Config, pkg: &str) -> Result<()> {
-    let s = device(cfg)?;
+    let s = device_to_change(cfg)?;
     let out = s
         .adb_capture(&["shell", "pm", "clear", &emulator::sh_single_quote(pkg)])
         .with_context(|| format!("failed to clear {pkg}"))?;
