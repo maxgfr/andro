@@ -522,6 +522,24 @@ fn a_replacement_that_works_takes_the_place_of_the_old_avd() {
 }
 
 #[test]
+fn a_reset_reaches_the_avd_that_a_cut_replacement_left_aside() {
+    let b = Sandbox::new("reset-aside");
+    b.adb(&format!("{ONCE_STARTED} 'emu avd name') exit 1;; {BOOTED}"));
+    b.provisioned(AVDMANAGER);
+    b.avd("pixel");
+    let avd = b.home().join("avd");
+    fs::rename(avd.join("andro.avd"), avd.join("andro.avd.previous")).unwrap();
+    fs::rename(avd.join("andro.ini"), avd.join("andro.ini.previous")).unwrap();
+    let out = b.andro(&["autoclean", "--reset", "--yes"]);
+    assert!(out.status.success(), "{}", text(&out));
+    // `up` puts that AVD back: its old data must not come with it.
+    let out = b.andro(&["up"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(avd.join("andro.avd/config.ini").exists());
+    assert!(!avd.join("andro.avd/userdata-qemu.img.qcow2").exists());
+}
+
+#[test]
 fn an_interrupted_replacement_is_undone() {
     let b = Sandbox::new("replace-cut");
     b.adb(&format!("{ONCE_STARTED} 'emu avd name') exit 1;; {BOOTED}"));

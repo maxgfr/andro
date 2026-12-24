@@ -871,7 +871,9 @@ pub fn autoclean(cfg: &Config, opts: &AutocleanOpts) -> Result<()> {
             println!("\nDEEP:");
             let mut deep_freed: u64 = 0;
             if reset {
-                for avd in avd_dirs(&s) {
+                // An AVD left aside by a cut replacement is put back by the next `up`.
+                let aside = avd_home_dirs(&s, ".avd.previous");
+                for avd in avd_dirs(&s).into_iter().chain(aside) {
                     let name = avd
                         .file_name()
                         .unwrap_or_default()
