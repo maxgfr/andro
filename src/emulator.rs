@@ -208,7 +208,12 @@ pub fn avd_matches(config_ini: &str, expected_sysdir: &str, expected_device: &st
     let sysdir = parse_image_sysdir(config_ini);
     let device = config_value(config_ini, "hw.device.name");
     match (sysdir, device) {
-        (Some(s), Some(d)) => s == expected_sysdir.trim_end_matches('/') && d == expected_device,
+        // The image can also be written as an absolute path.
+        (Some(s), Some(d)) => {
+            let image = expected_sysdir.trim_end_matches('/');
+            (s == image || (s.starts_with('/') && s.ends_with(&format!("/{image}"))))
+                && d == expected_device
+        }
         _ => false,
     }
 }
@@ -458,6 +463,15 @@ mod tests {
             "system-images/android-36/google_apis/arm64-v8a",
             "pixel"
         ));
+    }
+
+    #[test]
+    fn avd_matches_an_image_written_as_an_absolute_path() {
+        let ini = AVD_INI.replace("=system-images", "=/Users/me/.andro/sdk/system-images");
+        let image = "system-images/android-36/google_apis/arm64-v8a";
+        assert!(avd_matches(&ini, image, "pixel"));
+        assert!(!avd_matches(&ini, "system-images/android-3", "pixel"));
+        assert!(!avd_matches(&ini, "arm64-v8a", "pixel_6"));
     }
 
     #[test]
