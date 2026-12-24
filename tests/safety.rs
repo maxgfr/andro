@@ -252,6 +252,25 @@ fn an_image_that_an_avd_may_use_is_not_pruned() {
 }
 
 #[test]
+fn an_image_of_an_avd_set_aside_is_not_pruned() {
+    let b = Sandbox::new("images-aside");
+    b.adb(NONE_ATTACHED);
+    let img = b.file(&format!("home/sdk/{}/system.img", image()));
+    b.avd("pixel");
+    // As a change of device leaves it when it is stopped half way.
+    for (from, to) in [
+        ("andro.ini", "andro.ini.previous"),
+        ("andro.avd", "andro.avd.previous"),
+    ] {
+        let avds = b.home().join("avd");
+        fs::rename(avds.join(from), avds.join(to)).unwrap();
+    }
+    let out = b.andro(&["autoclean", "--images", "--yes"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(img.exists(), "the next `up` puts that AVD back");
+}
+
+#[test]
 fn dry_run_writes_nothing() {
     let b = Sandbox::new("dry-empty");
     let out = b.andro(&["autoclean", "--dry-run"]);

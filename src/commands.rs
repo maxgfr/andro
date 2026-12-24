@@ -974,16 +974,18 @@ fn path_size(p: &Path) -> u64 {
 /// The `<name>.avd` directories under `~/.andro/avd`, symlinked ones included:
 /// what they reference counts, though nothing in them is deleted.
 fn avd_dirs(s: &Sdk) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(rd) = fs::read_dir(s.avd_home()) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() && p.extension().and_then(|x| x.to_str()) == Some("avd") {
-                out.push(p);
-            }
-        }
-    }
-    out
+    avd_home_dirs(s, ".avd")
+}
+
+/// The directories under `~/.andro/avd` with a name that ends so.
+fn avd_home_dirs(s: &Sdk, suffix: &str) -> Vec<PathBuf> {
+    read_subdirs(&s.avd_home())
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(suffix))
+        })
+        .collect()
 }
 
 /// Installed system images not referenced by any AVD's `config.ini` — prunable.
@@ -1003,7 +1005,9 @@ fn stale_images(s: &Sdk) -> Result<Vec<String>> {
     }
     let sdk_root = format!("{}/", s.sdk_root().display());
     let mut referenced = Vec::new();
-    for avd in avd_dirs(s) {
+    // An interrupted replacement left the old AVD aside: the next `up` puts it back.
+    let aside = avd_home_dirs(s, ".avd.previous");
+    for avd in avd_dirs(s).into_iter().chain(aside) {
         let ini = fs::read_to_string(avd.join("config.ini")).unwrap_or_default();
         let image = emulator::parse_image_sysdir(&ini)
             .with_context(|| format!("{} does not say which one it uses", avd.display()))?;
