@@ -245,10 +245,12 @@ pub fn avd_label(sysdir: &str, device: &str) -> String {
 /// packages`, so the install/launch path has no new package to point at. This
 /// finds the one that was just written instead of guessing. `candidates` is the
 /// third-party package list; anything outside it is ignored. `lastUpdateTime`
-/// is `YYYY-MM-DD HH:MM:SS`, which compares correctly as a string.
+/// is `YYYY-MM-DD HH:MM:SS`, which compares correctly as a string. Two packages
+/// updated in the same second cannot be told apart: that gives none.
 pub fn most_recently_updated(dumpsys_packages: &str, candidates: &[String]) -> Option<String> {
     let mut current: Option<&str> = None;
     let mut best: Option<(String, String)> = None;
+    let mut tied = false;
     for line in dumpsys_packages.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("Package [") {
@@ -258,12 +260,17 @@ pub fn most_recently_updated(dumpsys_packages: &str, candidates: &[String]) -> O
             && candidates.iter().any(|c| c == pkg)
         {
             let when = value.trim().to_string();
-            if best.as_ref().is_none_or(|(best_when, _)| when > *best_when) {
-                best = Some((when, pkg.to_string()));
+            match &best {
+                Some((best_when, _)) if when < *best_when => {}
+                Some((best_when, best_pkg)) if when == *best_when => tied |= best_pkg != pkg,
+                _ => {
+                    tied = false;
+                    best = Some((when, pkg.to_string()));
+                }
             }
         }
     }
-    best.map(|(_, pkg)| pkg)
+    best.filter(|_| !tied).map(|(_, pkg)| pkg)
 }
 
 /// Parse `adb emu avd name`, whose reply is the AVD name followed by adb's
@@ -548,6 +555,20 @@ Packages:
         assert_eq!(
             most_recently_updated(DUMPSYS, &candidates),
             Some("com.old.app".to_string())
+        );
+    }
+
+    #[test]
+    fn most_recently_updated_does_not_choose_between_equal_times() {
+        let same = DUMPSYS.replace("2026-02-02 10:00:00", "2026-09-04 17:59:12");
+        let candidates = vec!["com.old.app".to_string(), "com.fresh.app".to_string()];
+        assert_eq!(most_recently_updated(&same, &candidates), None);
+        // A later one still counts, and a package listed twice is one package.
+        let later = same.replace("2026-09-04 18:00:00", "2026-09-05 08:00:00");
+        let with_settings = [candidates, vec!["com.android.settings".to_string()]].concat();
+        assert_eq!(
+            most_recently_updated(&format!("{later}{later}"), &with_settings),
+            Some("com.android.settings".to_string())
         );
     }
 
