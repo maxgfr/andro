@@ -273,6 +273,25 @@ fn an_image_of_an_avd_set_aside_is_not_pruned() {
 }
 
 #[test]
+fn an_avd_folder_that_cannot_be_read_is_not_an_empty_one() {
+    let b = Sandbox::new("images-unread");
+    b.adb(NONE_ATTACHED);
+    let img = b.file(&format!("home/sdk/{}/system.img", image()));
+    b.avd("pixel");
+    let avds = b.home().join("avd");
+    // Its content can still be reached, not listed.
+    fs::set_permissions(&avds, fs::Permissions::from_mode(0o311)).unwrap();
+    // The superuser of a CI container reads it all the same.
+    let unreadable = fs::read_dir(&avds).is_err();
+    let out = b.andro(&["autoclean", "--images", "--yes"]);
+    fs::set_permissions(&avds, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(img.exists(), "in use");
+    if unreadable {
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    }
+}
+
+#[test]
 fn dry_run_writes_nothing() {
     let b = Sandbox::new("dry-empty");
     let out = b.andro(&["autoclean", "--dry-run"]);

@@ -856,7 +856,7 @@ pub fn autoclean(cfg: &Config, opts: &AutocleanOpts) -> Result<()> {
         }
     }
     freed += sweep.reclaim(&s, &s.home().join("emulator.log"), "emulator.log");
-    for avd in avd_dirs(&s) {
+    for avd in avd_dirs(&s)? {
         let name = avd
             .file_name()
             .unwrap_or_default()
@@ -883,8 +883,8 @@ pub fn autoclean(cfg: &Config, opts: &AutocleanOpts) -> Result<()> {
             let mut deep_freed: u64 = 0;
             if reset {
                 // An AVD left aside by a cut replacement is put back by the next `up`.
-                let aside = avd_home_dirs(&s, ".avd.previous");
-                for avd in avd_dirs(&s).into_iter().chain(aside) {
+                let aside = avd_home_dirs(&s, ".avd.previous")?;
+                for avd in avd_dirs(&s)?.into_iter().chain(aside) {
                     let name = avd
                         .file_name()
                         .unwrap_or_default()
@@ -1000,19 +1000,30 @@ fn path_size(p: &Path) -> u64 {
 
 /// The `<name>.avd` directories under `~/.andro/avd`, symlinked ones included:
 /// what they reference counts, though nothing in them is deleted.
-fn avd_dirs(s: &Sdk) -> Vec<PathBuf> {
+fn avd_dirs(s: &Sdk) -> Result<Vec<PathBuf>> {
     avd_home_dirs(s, ".avd")
 }
 
 /// The directories under `~/.andro/avd` with a name that ends so.
-fn avd_home_dirs(s: &Sdk, suffix: &str) -> Vec<PathBuf> {
-    read_subdirs(&s.avd_home())
-        .into_iter()
-        .filter(|p| {
-            p.file_name()
-                .is_some_and(|name| name.to_string_lossy().ends_with(suffix))
-        })
-        .collect()
+/// A folder that is there and cannot be read is an error, not an empty one.
+fn avd_home_dirs(s: &Sdk, suffix: &str) -> Result<Vec<PathBuf>> {
+    let dir = s.avd_home();
+    let failed = || format!("cannot tell which AVDs {} holds", dir.display());
+    let entries = match fs::read_dir(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.with_context(failed)?,
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let path = entry.with_context(failed)?.path();
+        let named = path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(suffix));
+        if named && path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    Ok(dirs)
 }
 
 /// Installed system images not referenced by any AVD's `config.ini` — prunable.
@@ -1033,8 +1044,8 @@ fn stale_images(s: &Sdk) -> Result<Vec<String>> {
     let sdk_root = format!("{}/", s.sdk_root().display());
     let mut referenced = Vec::new();
     // An interrupted replacement left the old AVD aside: the next `up` puts it back.
-    let aside = avd_home_dirs(s, ".avd.previous");
-    for avd in avd_dirs(s).into_iter().chain(aside) {
+    let aside = avd_home_dirs(s, ".avd.previous")?;
+    for avd in avd_dirs(s)?.into_iter().chain(aside) {
         let ini = fs::read_to_string(avd.join("config.ini")).unwrap_or_default();
         let image = emulator::parse_image_sysdir(&ini)
             .with_context(|| format!("{} does not say which one it uses", avd.display()))?;
