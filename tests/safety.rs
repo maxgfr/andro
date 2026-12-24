@@ -701,6 +701,75 @@ fn wait_gives_up_when_package_manager_never_answers() {
 }
 
 #[test]
+fn a_jdk_cut_while_it_is_unpacked_is_not_taken_for_a_whole_one() {
+    let b = Sandbox::new("jdk-cut");
+    let top = b.root.join("jdk-17/Contents/Home");
+    fs::create_dir_all(top.join("bin")).unwrap();
+    fs::create_dir_all(top.join("lib")).unwrap();
+    fs::write(top.join("bin/java"), "#!/bin/sh\n").unwrap();
+    // Does not compress, so half of the archive holds `java` but not all of it.
+    let mut x = 1u32;
+    let modules: Vec<u8> = std::iter::repeat_with(|| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x as u8
+    })
+    .take(500_000)
+    .collect();
+    fs::write(top.join("lib/modules"), &modules).unwrap();
+    let archive = b.root.join("jdk.tar.gz");
+    let made = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&b.root)
+        .args([
+            "jdk-17/Contents/Home/bin/java",
+            "jdk-17/Contents/Home/lib/modules",
+        ])
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    // A curl that serves the archive for the JDK, and nothing else.
+    b.tool(
+        "../bin/curl",
+        &format!(
+            "for dest; do case $prev in -o) out=$dest;; esac; prev=$dest; done\n\
+             case $prev in *adoptium*) cp '{}' \"$out\";; *) exit 22;; esac",
+            archive.display()
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        b.root.join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let up = || {
+        Command::new(BIN)
+            .arg("--home")
+            .arg(b.home())
+            .arg("up")
+            .env("HOME", b.root.join("user"))
+            .env("PATH", &path)
+            .env_remove("ANDROID_SERIAL")
+            .output()
+            .expect("run andro")
+    };
+    let whole = fs::read(&archive).unwrap();
+    fs::write(&archive, &whole[..whole.len() / 2]).unwrap();
+    assert!(text(&up()).contains("extract JDK failed"));
+
+    fs::write(&archive, &whole).unwrap();
+    let out = up(); // stops after the JDK: there is no SDK to download
+    let unpacked = b.home().join("jdk/Contents/Home");
+    assert!(unpacked.join("bin/java").exists(), "{}", text(&out));
+    let got = fs::read(unpacked.join("lib/modules")).unwrap();
+    assert!(got == modules, "half a JDK was kept: {}", text(&out));
+}
+
+#[test]
 fn the_readme_configuration_works_as_printed() {
     let b = Sandbox::new("readme");
     let readme = include_str!("../README.md");

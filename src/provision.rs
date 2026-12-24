@@ -64,15 +64,22 @@ pub fn ensure_jdk(sdk: &Sdk, arch: &str) -> Result<()> {
     let tar = sdk.tmp_dir().join("jdk.tar.gz");
     eprintln!("⬇️  downloading JDK 17…");
     download(&sdk::jdk_url(arch), &tar)?;
+    // Unpacked aside: cut half way (a full disk, Ctrl-C), it would hold a `java`
+    // that passes for the whole JDK on the next run.
     let jdk_dir = sdk.home().join("jdk");
-    fs::create_dir_all(&jdk_dir)?;
+    let part = jdk_dir.join("unpacking");
+    remove_entry(&part)?;
+    fs::create_dir_all(&part)?;
     let mut c = Command::new("tar");
     c.arg("-xzf")
         .arg(&tar)
         .arg("-C")
-        .arg(&jdk_dir)
+        .arg(&part)
         .args(["--strip-components", "1"]);
     run_checked(c, "extract JDK")?;
+    remove_entry(&jdk_dir.join("Contents"))?;
+    move_entry(&part.join("Contents"), &jdk_dir.join("Contents"))?;
+    remove_entry(&part)?;
     let _ = fs::remove_file(&tar);
     Ok(())
 }
