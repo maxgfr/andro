@@ -235,11 +235,14 @@ fn build_config(cli: &Cli) -> Result<Config> {
     let home = cli.home.clone().unwrap_or_else(default_home);
     let file = config::load_config(&home);
     // Precedence everywhere: CLI flag > ANDRO_* env > config file > built-in.
-    let api = cli
-        .api
-        .or_else(|| std::env::var("ANDRO_API").ok().and_then(|v| v.parse().ok()))
-        .or(file.api)
-        .unwrap_or(DEFAULT_API);
+    // A value that is not a level must not fall back to the default one: `up` would
+    // replace the AVD of the level that was meant.
+    let api = match std::env::var("ANDRO_API") {
+        Ok(v) if cli.api.is_none() && !v.is_empty() => v
+            .parse()
+            .map_err(|_| anyhow!("ANDRO_API is '{v}' (expected a number, such as 34)"))?,
+        _ => cli.api.or(file.api).unwrap_or(DEFAULT_API),
+    };
     let profile = if let Some(p) = cli.profile.as_deref() {
         Profile::parse(p)
             .ok_or_else(|| anyhow!("unknown --profile '{p}' (expected: phone or tv)"))?

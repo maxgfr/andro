@@ -770,6 +770,27 @@ fn a_jdk_cut_while_it_is_unpacked_is_not_taken_for_a_whole_one() {
 }
 
 #[test]
+fn an_api_level_that_is_not_a_number_is_refused() {
+    let b = Sandbox::new("api");
+    let doctor = |api: &str| {
+        Command::new(BIN)
+            .arg("--home")
+            .arg(b.home())
+            .arg("doctor")
+            .env("HOME", b.root.join("user"))
+            .env("ANDRO_API", api)
+            .output()
+            .expect("run andro")
+    };
+    // It fell back to 36, and `up` then replaced the AVD of the level meant.
+    let out = doctor("android-34");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("ANDRO_API"), "{}", text(&out));
+    assert!(text(&doctor("34")).contains("system-images;android-34;"));
+    assert!(text(&doctor("")).contains("system-images;android-36;"));
+}
+
+#[test]
 fn the_readme_configuration_works_as_printed() {
     let b = Sandbox::new("readme");
     let readme = include_str!("../README.md");
