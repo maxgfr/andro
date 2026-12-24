@@ -58,8 +58,10 @@ impl Sandbox {
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// An adb that answers each command line with the matching `case` arm.
+    /// An adb that answers each command line with the matching `case` arm. andro
+    /// downloads its JDK before any SDK, so a home with an adb has one.
     fn adb(&self, arms: &str) {
+        fs::create_dir_all(self.home().join("jdk")).unwrap();
         let count = self.root.join("adb-calls");
         self.tool(
             "sdk/platform-tools/adb",
@@ -318,6 +320,30 @@ fn a_home_andro_never_set_up_is_refused() {
     }
     // With its SDK there, the same stray file no longer stops `clean`.
     b.adb(NONE_ATTACHED);
+    let out = b.andro(&["clean", "--yes"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!b.home().exists());
+}
+
+#[test]
+fn a_home_with_the_sdk_or_the_avds_of_another_program_is_refused() {
+    // `~/Library/Android` holds the SDK of Android Studio, `~/.android` its AVDs.
+    for theirs in ["sdk/platforms/android.jar", "avd/Pixel.avd/cache.img"] {
+        let b = Sandbox::new("studio");
+        let kept = b.file(&format!("home/{theirs}"));
+        for args in [&["clean", "--yes"][..], &["autoclean", "--deep", "--yes"]] {
+            let out = b.andro(args);
+            assert!(kept.exists(), "{args:?} deleted {theirs}: {}", text(&out));
+            assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        }
+    }
+}
+
+#[test]
+fn a_first_run_cut_short_can_be_cleaned() {
+    let b = Sandbox::new("cut-first-run");
+    b.file("home/tmp/jdk.tar.gz.part");
+    b.file("home/config.toml");
     let out = b.andro(&["clean", "--yes"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(!b.home().exists());
@@ -688,6 +714,7 @@ impl Sandbox {
     /// it has been read.
     fn fleet(&self, devices: &[(&str, &str)]) {
         self.attach("devices", devices);
+        fs::create_dir_all(self.home().join("jdk")).unwrap();
         fs::write(self.root.join("avd-name"), "andro\nOK\n").unwrap();
         self.tool(
             "sdk/platform-tools/adb",

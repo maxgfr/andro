@@ -748,6 +748,11 @@ pub fn clean(cfg: &Config, yes: bool) -> Result<()> {
             )
         })?;
     let _ = s.adb_try(&["kill-server"]);
+    // The JDK tells that the home is andro's: it stays until these are gone, so
+    // that a `clean` cut short can be run again.
+    for first in [s.sdk_root(), s.avd_home()] {
+        provision::remove_entry(&first)?;
+    }
     fs::remove_dir_all(&cfg.home)
         .with_context(|| format!("failed to remove {}", cfg.home.display()))?;
     println!("🗑  removed {} — nothing left behind", cfg.home.display());
@@ -757,17 +762,26 @@ pub fn clean(cfg: &Config, yes: bool) -> Result<()> {
 /// Refuse a `--home` that andro never set up: `clean` would delete all of it, and
 /// `autoclean` its `tmp`, which may well be someone else's.
 fn require_andro_home(s: &Sdk) -> Result<()> {
-    let set_up = ["sdk", "avd", "jdk", "home/.android"]
-        .iter()
-        .any(|d| s.home().join(d).is_dir());
-    let foreign = foreign_entries(s)?;
-    if set_up || foreign.iter().all(|n| n == "config.toml") {
+    // The JDK comes first, so every home that got further has one. An SDK or AVDs
+    // without it are another program's: `~/Library/Android` holds Android Studio's.
+    if s.home().join("jdk").is_dir() {
+        return Ok(());
+    }
+    let mut theirs = foreign_entries(s)?;
+    theirs.retain(|n| n != "config.toml");
+    for d in ["sdk", "avd"] {
+        if s.home().join(d).exists() {
+            theirs.push(d.into());
+        }
+    }
+    if theirs.is_empty() {
         return Ok(());
     }
     bail!(
-        "{} does not look like an andro home (it holds {}) — nothing was removed",
+        "{} does not look like an andro home (it holds {}, and no JDK of andro's) — \
+         nothing was removed",
         s.home().display(),
-        foreign.join(", ")
+        theirs.join(", ")
     )
 }
 
