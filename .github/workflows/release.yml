@@ -62,7 +62,10 @@ jobs:
       - name: Check the architecture and the signature
         run: |
           lipo target/${{ matrix.target }}/release/andro -verify_arch ${{ matrix.arch }}
-          codesign --verify --strict --verbose target/${{ matrix.target }}/release/andro
+          # The linker signs for Apple Silicon only: Intel runs an unsigned binary.
+          if [ "${{ matrix.arch }}" = arm64 ]; then
+            codesign --verify --strict --verbose target/${{ matrix.target }}/release/andro
+          fi
 
       - name: Rename binary
         run: cp target/${{ matrix.target }}/release/andro ${{ matrix.artifact }}
