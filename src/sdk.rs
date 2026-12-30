@@ -227,6 +227,9 @@ impl Sdk {
             .env("ANDROID_PREFS_ROOT", self.home_dir())
             .env("ANDROID_SDK_HOME", self.home_dir())
             .env("ANDROID_ADB_SERVER_PORT", ADB_SERVER_PORT.to_string())
+            // Either of these would lead adb to another server, whatever the port.
+            .env_remove("ADB_SERVER_SOCKET")
+            .env_remove("ANDROID_ADB_SERVER_ADDRESS")
             .env("TMPDIR", self.tmp_dir())
             .env("ANDROID_TMP", self.tmp_dir())
             .env("PATH", path);

@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use crate::config::Config;
 use crate::emulator;
 use crate::emulator::InstallInput;
+use crate::output::{note, print_all, say};
 use crate::provision::{self, EmulatorState};
 use crate::sdk::{Profile, Sdk};
 
@@ -44,10 +45,12 @@ fn emulator_device(cfg: &Config) -> Result<Sdk> {
 pub fn up(cfg: &Config) -> Result<()> {
     provision::up(&sdk(cfg), cfg)?;
     match &cfg.serial {
-        Some(serial) => println!("✅ {serial} ready"),
-        None => println!(
+        Some(serial) => say!("✅ {serial} ready"),
+        None => say!(
             "✅ emulator ready ({:?}, android-{}, {})",
-            cfg.profile, cfg.api, cfg.device
+            cfg.profile,
+            cfg.api,
+            cfg.device
         ),
     }
     Ok(())
@@ -79,26 +82,26 @@ pub fn run(
         .ok()
         .map(|o| emulator::parse_packages(&o));
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("app");
-    eprintln!("📦 installing {name}…");
+    note!("📦 installing {name}…");
     install_target(&s, target, downgrade)?;
     let after = emulator::parse_packages(&s.adb_capture(&pkgs)?);
 
     let pkg = before
         .and_then(|b| emulator::newly_installed(&b, &after).into_iter().next())
         // Reinstalling an app the device already has adds nothing to the package
-        // list, so fall back to whichever third-party package was just written,
-        // never to an arbitrary one.
-        .or_else(|| just_updated_package(&s, &after));
-    println!("✅ installed {}", pkg.as_deref().unwrap_or(name));
+        // list, so fall back to whichever package was just written, never to an
+        // arbitrary one.
+        .or_else(|| just_updated_package(&s));
+    say!("✅ installed {}", pkg.as_deref().unwrap_or(name));
 
     if launch {
         let pkg = pkg.context(
             "installed, but could not tell which package it is — \
              start it with `andro launch <pkg>` (`andro list` shows the names)",
         )?;
-        eprintln!("🚀 launching {pkg} ({:?})…", cfg.profile);
+        note!("🚀 launching {pkg} ({:?})…", cfg.profile);
         launch_app(&s, cfg, &pkg)?;
-        println!("✅ {pkg} launched");
+        say!("✅ {pkg} launched");
     }
     if clean_after {
         clean(cfg, true)?;
@@ -106,11 +109,11 @@ pub fn run(
     Ok(())
 }
 
-/// The third-party package with the freshest `lastUpdateTime`, i.e. the one the
-/// install just refreshed. Best-effort: `None` if dumpsys can't be read.
-fn just_updated_package(s: &Sdk, candidates: &[String]) -> Option<String> {
+/// The package with the freshest `lastUpdateTime`, i.e. the one the install just
+/// refreshed. Best-effort: `None` if dumpsys can't be read.
+fn just_updated_package(s: &Sdk) -> Option<String> {
     let out = s.adb_try(&["shell", "dumpsys", "package", "packages"])?;
-    emulator::most_recently_updated(&out, candidates)
+    emulator::most_recently_updated(&out)
 }
 
 /// Install whatever `target` is — single apk, split-apk directory, bundle zip, or
@@ -120,7 +123,7 @@ fn install_target(s: &Sdk, target: &Path, downgrade: bool) -> Result<()> {
         InstallInput::Single => install_apks(s, &[target.to_path_buf()], downgrade),
         InstallInput::MultiApk => install_apks(s, &collect_apks(target)?, downgrade),
         // Unzip the bundle into scratch space, then install whatever apks it holds.
-        InstallInput::Bundle => install_into_tmp(s, downgrade, |tmp| extract_zip(target, tmp)),
+        InstallInput::Bundle => install_into_tmp(s, downgrade, |tmp| unpack(s, target, tmp)),
         // adb can't install an .aab — bundletool turns it into the splits matching
         // the booted emulator (talking to it over andro's private adb port), which
         // we then install-multiple with andro's usual flags.
@@ -150,6 +153,20 @@ fn install_into_tmp(
     res
 }
 
+/// Unpack a bundle into loose `.apk`s in `dest`. An `.apks` that bundletool built
+/// (it has a `toc.pb`) holds the splits of every device, which adb refuses all
+/// together: bundletool then picks those of this one.
+fn unpack(s: &Sdk, archive: &Path, dest: &Path) -> Result<()> {
+    extract_zip(archive, dest)?;
+    if !dest.join("toc.pb").exists() {
+        return Ok(());
+    }
+    provision::remove_entry(dest)?;
+    fs::create_dir_all(dest)?;
+    provision::ensure_bundletool(s)?;
+    with_device_spec(s, |spec| extract_matched(s, archive, spec, dest))
+}
+
 /// Convert an `.aab` into the splits matching the booted emulator, leaving loose
 /// `.apk`s in `dest`. Three bundletool steps, all reusing one device spec so build
 /// and extract agree: read the emulator's spec (abi/density/sdk/locale), build only
@@ -157,20 +174,9 @@ fn install_into_tmp(
 /// emits exactly the matched splits — no mutually-exclusive standalones. The spec and
 /// intermediate archive live outside `dest` so `collect_apks` only sees the apks.
 fn build_aab_splits(s: &Sdk, aab: &Path, dest: &Path) -> Result<()> {
-    let pid = std::process::id();
-    let spec = s.tmp_dir().join(format!("aab-spec-{pid}.json"));
-    let apks = s.tmp_dir().join(format!("aab-{pid}.apks"));
-    let _ = fs::remove_file(&spec);
+    let apks = s.tmp_dir().join(format!("aab-{}.apks", std::process::id()));
     let _ = fs::remove_file(&apks);
-    let res = (|| {
-        s.bundletool(&[
-            "get-device-spec",
-            "--connected-device",
-            &format!("--adb={}", s.adb().display()),
-            &format!("--output={}", spec.display()),
-            "--overwrite",
-        ])
-        .context("bundletool get-device-spec failed (is the emulator booted?)")?;
+    let res = with_device_spec(s, |spec| {
         s.bundletool(&[
             "build-apks",
             &format!("--bundle={}", aab.display()),
@@ -179,18 +185,42 @@ fn build_aab_splits(s: &Sdk, aab: &Path, dest: &Path) -> Result<()> {
             "--overwrite",
         ])
         .context("bundletool build-apks failed")?;
-        s.bundletool(&[
-            "extract-apks",
-            &format!("--apks={}", apks.display()),
-            &format!("--device-spec={}", spec.display()),
-            &format!("--output-dir={}", dest.display()),
-        ])
-        .context("bundletool extract-apks failed")?;
-        Ok(())
-    })();
-    let _ = fs::remove_file(&spec);
+        extract_matched(s, &apks, spec, dest)
+    });
     let _ = fs::remove_file(&apks);
     res
+}
+
+/// Write the spec of the device to a file for the time of `work`.
+fn with_device_spec(s: &Sdk, work: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let spec = s
+        .tmp_dir()
+        .join(format!("device-spec-{}.json", std::process::id()));
+    let _ = fs::remove_file(&spec);
+    let res = s
+        .bundletool(&[
+            "get-device-spec",
+            "--connected-device",
+            &format!("--adb={}", s.adb().display()),
+            &format!("--output={}", spec.display()),
+            "--overwrite",
+        ])
+        .context("bundletool get-device-spec failed (is the emulator booted?)")
+        .and_then(|_| work(&spec));
+    let _ = fs::remove_file(&spec);
+    res
+}
+
+/// Take the splits that match the device out of a set that bundletool built.
+fn extract_matched(s: &Sdk, apks: &Path, spec: &Path, dest: &Path) -> Result<()> {
+    s.bundletool(&[
+        "extract-apks",
+        &format!("--apks={}", apks.display()),
+        &format!("--device-spec={}", spec.display()),
+        &format!("--output-dir={}", dest.display()),
+    ])
+    .context("bundletool extract-apks failed")?;
+    Ok(())
 }
 
 /// Install one or many apks via `adb install` / `install-multiple`, granting
@@ -272,9 +302,9 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
 /// `andro launch <pkg>` — launch an already-installed app (boots if needed).
 pub fn launch(cfg: &Config, pkg: &str) -> Result<()> {
     let s = provision::up(&sdk(cfg), cfg)?;
-    eprintln!("🚀 launching {pkg} ({:?})…", cfg.profile);
+    note!("🚀 launching {pkg} ({:?})…", cfg.profile);
     launch_app(&s, cfg, pkg)?;
-    println!("✅ {pkg} launched");
+    say!("✅ {pkg} launched");
     Ok(())
 }
 
@@ -284,7 +314,7 @@ pub fn uninstall(cfg: &Config, pkg: &str) -> Result<()> {
     s.adb_capture(&["uninstall", pkg])
         .and_then(|out| reject_failure(&out))
         .with_context(|| format!("failed to uninstall {pkg}"))?;
-    println!("🗑  uninstalled {pkg}");
+    say!("🗑  uninstalled {pkg}");
     Ok(())
 }
 
@@ -321,7 +351,7 @@ pub fn screenshot(cfg: &Config, out: Option<&Path>) -> Result<()> {
         );
     }
     save(&dest, |to| Ok(fs::write(to, &png)?))?;
-    println!("📸 saved {}", dest.display());
+    say!("📸 saved {}", dest.display());
     Ok(())
 }
 
@@ -353,7 +383,7 @@ pub fn clear(cfg: &Config, pkg: &str) -> Result<()> {
     if !out.contains("Success") {
         bail!("pm clear failed for {pkg}: {out}");
     }
-    println!("🧹 cleared data for {pkg}");
+    say!("🧹 cleared data for {pkg}");
     Ok(())
 }
 
@@ -373,13 +403,11 @@ pub fn list(cfg: &Config, system: bool, json: bool) -> Result<()> {
             .map(|p| format!("\"{p}\""))
             .collect::<Vec<_>>()
             .join(",");
-        println!("[{body}]");
+        print_all(format!("[{body}]\n").as_bytes())
     } else {
-        for p in pkgs {
-            println!("{p}");
-        }
+        let lines: String = pkgs.iter().map(|p| format!("{p}\n")).collect();
+        print_all(lines.as_bytes())
     }
-    Ok(())
 }
 
 /// `andro open <url>` — fire a VIEW intent (deep-link / URL-scheme testing).
@@ -394,7 +422,7 @@ pub fn open(cfg: &Config, url: &str, pkg: Option<&str>) -> Result<()> {
     if !ok || out.contains("Error:") {
         bail!("could not open {url}:\n{}", out.trim());
     }
-    println!("🔗 opened {url}");
+    say!("🔗 opened {url}");
     Ok(())
 }
 
@@ -435,7 +463,7 @@ pub fn applog(cfg: &Config, pkg: &str, clear: bool, crash: bool) -> Result<()> {
 /// that follow then include old ones.
 fn clear_log(s: &Sdk) {
     if let Err(e) = s.adb_capture(&["logcat", "-c"]) {
-        eprintln!("⚠️  the log buffer was not cleared: {e:#}");
+        note!("⚠️  the log buffer was not cleared: {e:#}");
     }
 }
 
@@ -448,7 +476,7 @@ pub fn wait(cfg: &Config, timeout_secs: u64, boot_only: bool) -> Result<()> {
         None => sdk(cfg),
     };
     provision::wait_ready(&s, Duration::from_secs(timeout_secs), boot_only)?;
-    println!("✅ ready");
+    say!("✅ ready");
     Ok(())
 }
 
@@ -458,7 +486,7 @@ pub fn push(cfg: &Config, local: &Path, remote: &str) -> Result<()> {
     let l = local.to_string_lossy();
     s.adb_capture(&["push", l.as_ref(), remote])
         .with_context(|| format!("failed to push {}", local.display()))?;
-    println!("⬆️  pushed {} → {remote}", local.display());
+    say!("⬆️  pushed {} → {remote}", local.display());
     Ok(())
 }
 
@@ -466,7 +494,6 @@ pub fn push(cfg: &Config, local: &Path, remote: &str) -> Result<()> {
 /// it lands in the consolidated `~/.andro/tmp`.
 pub fn pull(cfg: &Config, remote: &str, local: Option<&Path>) -> Result<()> {
     let s = device(cfg)?;
-    let _ = fs::create_dir_all(s.tmp_dir());
     let dest = local.map(Path::to_path_buf).unwrap_or_else(|| {
         let name = Path::new(remote).file_name().unwrap_or_default();
         s.tmp_dir().join(name)
@@ -474,7 +501,7 @@ pub fn pull(cfg: &Config, remote: &str, local: Option<&Path>) -> Result<()> {
     let d = dest.to_string_lossy();
     s.adb_capture(&["pull", remote, d.as_ref()])
         .with_context(|| format!("failed to pull {remote}"))?;
-    println!("⬇️  pulled {remote} → {}", dest.display());
+    say!("⬇️  pulled {remote} → {}", dest.display());
     Ok(())
 }
 
@@ -492,20 +519,19 @@ pub fn reverse(
         let out = s
             .adb_capture(&["reverse", "--list"])
             .context("adb reverse --list failed")?;
-        println!("{out}");
-        return Ok(());
+        return print_all(format!("{out}\n").as_bytes());
     }
     if remove_all {
         s.adb_capture(&["reverse", "--remove-all"])
             .context("adb reverse --remove-all failed")?;
-        println!("removed all reverse port bridges");
+        say!("removed all reverse port bridges");
         return Ok(());
     }
     let hp = host_port.context("usage: andro reverse <host_port> [device_port]")?;
     let dp = device_port.unwrap_or(hp);
     s.adb_capture(&["reverse", &format!("tcp:{dp}"), &format!("tcp:{hp}")])
         .context("adb reverse failed")?;
-    println!("🔁 device localhost:{dp} → host localhost:{hp}");
+    say!("🔁 device localhost:{dp} → host localhost:{hp}");
     Ok(())
 }
 
@@ -520,7 +546,7 @@ pub fn record(cfg: &Config, out: Option<&Path>, time_secs: u32) -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("recording.mp4"));
     // A clip left by an earlier run must not pass for this one.
     let _ = s.adb_try(&["shell", "rm", "-f", device_path]);
-    eprintln!("⏺  recording {secs}s…");
+    note!("⏺  recording {secs}s…");
     s.adb_capture(&[
         "shell",
         "screenrecord",
@@ -539,7 +565,7 @@ pub fn record(cfg: &Config, out: Option<&Path>, time_secs: u32) -> Result<()> {
         Ok(())
     })?;
     let _ = s.adb_try(&["shell", "rm", device_path]);
-    println!("🎬 saved {}", dest.display());
+    say!("🎬 saved {}", dest.display());
     Ok(())
 }
 
@@ -559,32 +585,40 @@ pub fn test(cfg: &Config, pkg: &str, runner: Option<&str>, class: Option<&str>) 
     }
     args.push(&target);
     let (ok, out) = s.adb_output(&args);
-    print!("{out}");
+    print_all(out.as_bytes())?;
     if !ok {
         bail!("instrumentation tests failed: adb exited with an error");
     }
     if let Err(why) = emulator::instrumentation_verdict(&out) {
         bail!("instrumentation tests failed: {why}");
     }
-    println!("✅ tests passed");
+    say!("✅ tests passed");
     Ok(())
 }
 
 /// Launch the app by resolving its launchable activity for the profile's
 /// category (falling back to the other category), then `am start`. This avoids
 /// `monkey`, whose exit code is unreliable.
+///
+/// With several launcher icons (LeakCanary adds one), `resolve-activity` answers
+/// with Android's own "choose an app" screen: take the first of the list then, as
+/// `getLaunchIntentForPackage` does.
 fn launch_app(s: &Sdk, cfg: &Config, pkg: &str) -> Result<()> {
     let categories = match cfg.profile {
         Profile::Tv => [Profile::Tv, Profile::Phone],
         Profile::Phone => [Profile::Phone, Profile::Tv],
     };
-    for profile in categories {
+    let mut refused = None;
+    for (profile, query) in categories
+        .into_iter()
+        .flat_map(|p| [(p, "resolve-activity"), (p, "query-activities")])
+    {
         let cat = profile.launch_category();
         let (_, resolved) = s.adb_output(&[
             "shell",
             "cmd",
             "package",
-            "resolve-activity",
+            query,
             "--brief",
             "-c",
             cat,
@@ -597,9 +631,13 @@ fn launch_app(s: &Sdk, cfg: &Config, pkg: &str) -> Result<()> {
             if ok && !out.contains("Error:") {
                 return Ok(());
             }
+            refused.get_or_insert(out);
         }
     }
-    bail!("could not find a launchable activity for {pkg}");
+    match refused {
+        Some(why) => bail!("{pkg} did not start:\n{}", why.trim()),
+        None => bail!("could not find a launchable activity for {pkg}"),
+    }
 }
 
 /// `andro status` — exits 0 (booted) / 2 (running, not booted) / 3 (not running)
@@ -625,7 +663,7 @@ pub fn status(cfg: &Config, json: bool) -> Result<()> {
             .as_deref()
             .map(|n| format!("\"{n}\""))
             .unwrap_or_else(|| "null".to_string());
-        println!(
+        say!(
             "{{\"running\":{running},\"booted\":{booted},\"avd\":\"{}\",\"running_avd\":{running_avd_json},\"profile\":\"{:?}\",\"api\":{},\"adb_port\":{}}}",
             cfg.profile.avd_name(),
             cfg.profile,
@@ -634,11 +672,11 @@ pub fn status(cfg: &Config, json: bool) -> Result<()> {
         );
     } else if running {
         match running_avd.as_deref() {
-            Some(avd) => println!("emulator: running (avd={avd}, booted={booted})"),
-            None => println!("emulator: running (booted={booted})"),
+            Some(avd) => say!("emulator: running (avd={avd}, booted={booted})"),
+            None => say!("emulator: running (booted={booted})"),
         }
     } else {
-        println!("emulator: not running");
+        say!("emulator: not running");
     }
     // process::exit skips stdout's buffer flush — do it explicitly.
     let _ = std::io::stdout().flush();
@@ -661,9 +699,9 @@ pub fn status(cfg: &Config, json: bool) -> Result<()> {
 pub fn stop(cfg: &Config) -> Result<()> {
     let s = emulator_device(cfg)?;
     if stop_emulator(&s)? {
-        println!("⏹  emulator stopped");
+        say!("⏹  emulator stopped");
     } else {
-        println!("emulator not running");
+        say!("emulator not running");
     }
     Ok(())
 }
@@ -688,7 +726,7 @@ fn stop_emulator(s: &Sdk) -> Result<bool> {
             return Ok(true);
         }
         if attempt == 0 {
-            eprintln!("… emulator still attached, asking again");
+            note!("… emulator still attached, asking again");
         }
     }
     bail!("emulator did not stop — run `andro status`, then try again");
@@ -724,11 +762,11 @@ pub fn clean(cfg: &Config, yes: bool) -> Result<()> {
     // its contained dirs under a missing home (see `Sdk::command`) — together
     // that is what makes "nothing left behind" hold for later commands too.
     if !cfg.home.exists() {
-        println!("nothing to clean ({} does not exist)", cfg.home.display());
+        say!("nothing to clean ({} does not exist)", cfg.home.display());
         return Ok(());
     }
     if !yes {
-        println!(
+        say!(
             "This will permanently remove {}.\nRe-run with --yes to confirm.",
             cfg.home.display()
         );
@@ -766,7 +804,7 @@ pub fn clean(cfg: &Config, yes: bool) -> Result<()> {
     }
     fs::remove_dir_all(&cfg.home)
         .with_context(|| format!("failed to remove {}", cfg.home.display()))?;
-    println!("🗑  removed {} — nothing left behind", cfg.home.display());
+    say!("🗑  removed {} — nothing left behind", cfg.home.display());
     Ok(())
 }
 
@@ -812,7 +850,7 @@ pub struct AutocleanOpts {
 /// Never wipes the SDK/JDK/active image (that's `clean`), never touches user files.
 pub fn autoclean(cfg: &Config, opts: &AutocleanOpts) -> Result<()> {
     if !cfg.home.exists() {
-        println!("nothing to clean ({} does not exist)", cfg.home.display());
+        say!("nothing to clean ({} does not exist)", cfg.home.display());
         return Ok(());
     }
     let s = sdk(cfg);
@@ -836,7 +874,7 @@ pub fn autoclean(cfg: &Config, opts: &AutocleanOpts) -> Result<()> {
     };
     let mut freed: u64 = 0;
 
-    println!("SAFE (regenerates, no re-download):");
+    say!("SAFE (regenerates, no re-download):");
     freed += sweep.reclaim(&s, &s.tmp_dir(), "tmp/");
     freed += sweep.reclaim(&s, &s.home().join(".extract"), ".extract (legacy)");
     freed += sweep.reclaim(&s, &s.android_home().join("cache"), ".android/cache");
@@ -872,14 +910,14 @@ pub fn autoclean(cfg: &Config, opts: &AutocleanOpts) -> Result<()> {
             freed += sweep.reclaim(&s, &avd.join(f), &format!("avd/{name}/{f}"));
         }
     }
-    println!("  {:─<54}", "");
-    println!("  freed (safe): {}", emulator::human_bytes(freed));
+    say!("  {:─<54}", "");
+    say!("  freed (safe): {}", emulator::human_bytes(freed));
 
     if reset || images {
         if !opts.yes && !dry {
-            println!("\nDEEP actions need --yes (or --dry-run to preview) — nothing deep removed.");
+            say!("\nDEEP actions need --yes (or --dry-run to preview) — nothing deep removed.");
         } else {
-            println!("\nDEEP:");
+            say!("\nDEEP:");
             let mut deep_freed: u64 = 0;
             if reset {
                 // An AVD left aside by a cut replacement is put back by the next `up`.
@@ -915,8 +953,8 @@ pub fn autoclean(cfg: &Config, opts: &AutocleanOpts) -> Result<()> {
                     Err(e) => sweep.fail(format!("no system image was pruned: {e:#}")),
                 }
             }
-            println!("  {:─<54}", "");
-            println!("  freed (deep): {}", emulator::human_bytes(deep_freed));
+            say!("  {:─<54}", "");
+            say!("  freed (deep): {}", emulator::human_bytes(deep_freed));
             freed += deep_freed;
         }
     }
@@ -925,13 +963,11 @@ pub fn autoclean(cfg: &Config, opts: &AutocleanOpts) -> Result<()> {
         if opts.yes || dry {
             freed += clean_legacy_android(&mut sweep)?;
         } else {
-            println!(
-                "\n--legacy needs --yes (or --dry-run to preview) — ~/.android was not touched."
-            );
+            say!("\n--legacy needs --yes (or --dry-run to preview) — ~/.android was not touched.");
         }
     }
 
-    println!(
+    say!(
         "\ntotal {}: {}",
         if dry { "would free" } else { "freed" },
         emulator::human_bytes(freed)
@@ -952,7 +988,7 @@ struct Sweep {
 
 impl Sweep {
     fn fail(&mut self, why: String) {
-        println!("  ⚠️  {why}");
+        say!("  ⚠️  {why}");
         self.failed.push(why);
     }
 
@@ -960,7 +996,7 @@ impl Sweep {
     /// somewhere else, whatever its path says: it stays.
     fn reclaim(&mut self, s: &Sdk, p: &Path, label: &str) -> u64 {
         if p.exists() && !s.owns(p) {
-            println!("  {label:<48} left alone (behind a symlink)");
+            say!("  {label:<48} left alone (behind a symlink)");
             return 0;
         }
         self.remove(p, label)
@@ -979,7 +1015,7 @@ impl Sweep {
             return 0;
         }
         let verb = if self.dry { "would remove" } else { "removed" };
-        println!("  {label:<48} {:>10}   {verb}", emulator::human_bytes(sz));
+        say!("  {label:<48} {:>10}   {verb}", emulator::human_bytes(sz));
         sz
     }
 }
@@ -1041,7 +1077,6 @@ fn stale_images(s: &Sdk) -> Result<Vec<String>> {
             }
         }
     }
-    let sdk_root = format!("{}/", s.sdk_root().display());
     let mut referenced = Vec::new();
     // An interrupted replacement left the old AVD aside: the next `up` puts it back.
     let aside = avd_home_dirs(s, ".avd.previous")?;
@@ -1049,7 +1084,9 @@ fn stale_images(s: &Sdk) -> Result<Vec<String>> {
         let ini = fs::read_to_string(avd.join("config.ini")).unwrap_or_default();
         let image = emulator::parse_image_sysdir(&ini)
             .with_context(|| format!("{} does not say which one it uses", avd.display()))?;
-        referenced.push(image.strip_prefix(&sdk_root).unwrap_or(&image).to_string());
+        // It can be an absolute path, through a link or another name of the home.
+        let at = image.rfind("system-images/").unwrap_or(0);
+        referenced.push(image[at..].to_string());
     }
     Ok(emulator::unreferenced_images(&installed, &referenced))
 }
@@ -1092,9 +1129,9 @@ fn foreign_entries(s: &Sdk) -> Result<Vec<String>> {
 fn list_skipped_user_files(s: &Sdk) -> Result<()> {
     let skipped = foreign_entries(s)?;
     if !skipped.is_empty() {
-        println!("\nskipped (not andro-managed — left untouched):");
+        say!("\nskipped (not andro-managed — left untouched):");
         for n in skipped {
-            println!("  {n}");
+            say!("  {n}");
         }
     }
     Ok(())
@@ -1110,13 +1147,13 @@ fn clean_legacy_android(sweep: &mut Sweep) -> Result<u64> {
         return Ok(0);
     }
     let Some(entries) = legacy_residue(&dir)? else {
-        println!(
+        say!(
             "\n⚠️  {} holds non-andro files — left untouched. Remove manually if intended.",
             dir.display()
         );
         return Ok(0);
     };
-    println!("\nLEGACY ~/.android (andro-only residue):");
+    say!("\nLEGACY ~/.android (andro-only residue):");
     let mut freed = 0;
     for name in &entries {
         freed += sweep.remove(&dir.join(name), &format!("~/.android/{name}"));
@@ -1159,8 +1196,7 @@ pub fn logcat(cfg: &Config, dump: bool, clear: bool) -> Result<()> {
         let out = s
             .adb_capture(&["logcat", "-d"])
             .context("adb logcat -d failed")?;
-        println!("{out}");
-        return Ok(());
+        return print_all(format!("{out}\n").as_bytes());
     }
     let status = s
         .command(&s.adb())
@@ -1177,29 +1213,31 @@ pub fn logcat(cfg: &Config, dump: bool, clear: bool) -> Result<()> {
 pub fn doctor(cfg: &Config) -> Result<()> {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
-    println!("os/arch: {os} / {arch}");
+    say!("os/arch: {os} / {arch}");
     if os != "macos" {
-        println!("⚠️  andro's native emulator needs macOS (Hypervisor.framework).");
+        say!("⚠️  andro's native emulator needs macOS (Hypervisor.framework).");
     } else if arch == "aarch64" {
-        println!("✅ Apple Silicon — arm64 images run natively via HVF");
+        say!("✅ Apple Silicon — arm64 images run natively via HVF");
     } else {
-        println!("ℹ️  Intel Mac — will use x86_64 images");
+        say!("ℹ️  Intel Mac — will use x86_64 images");
     }
     if let Some(hv) = hv_support() {
-        println!(
+        say!(
             "{} Hypervisor.framework: {}",
             if hv { "✅" } else { "❌" },
             if hv { "available" } else { "unavailable" }
         );
     }
-    println!("home:    {}", cfg.home.display());
-    println!(
+    say!("home:    {}", cfg.home.display());
+    say!(
         "api:     {}   profile: {:?}   device: {}",
-        cfg.api, cfg.profile, cfg.device
+        cfg.api,
+        cfg.profile,
+        cfg.device
     );
-    println!("image:   {}", cfg.image());
+    say!("image:   {}", cfg.image());
     let s = sdk(cfg);
-    println!(
+    say!(
         "jdk:     {}",
         if s.java().exists() {
             "installed"
@@ -1207,7 +1245,7 @@ pub fn doctor(cfg: &Config) -> Result<()> {
             "missing (downloaded on first run)"
         }
     );
-    println!(
+    say!(
         "sdk:     {}",
         if s.sdkmanager().exists() {
             "installed"
@@ -1215,7 +1253,7 @@ pub fn doctor(cfg: &Config) -> Result<()> {
             "missing (downloaded on first run)"
         }
     );
-    println!(
+    say!(
         "bundletool: {}",
         if s.bundletool_jar().exists() {
             "installed"
@@ -1223,7 +1261,7 @@ pub fn doctor(cfg: &Config) -> Result<()> {
             "missing (downloaded on first .aab)"
         }
     );
-    println!(
+    say!(
         "adb port: {} (dedicated — andro's device isn't on the global 5037)",
         crate::sdk::ADB_SERVER_PORT
     );
@@ -1239,7 +1277,7 @@ fn warn_legacy_residue() {
         return;
     };
     if let Ok(Some(_)) = legacy_residue(&dir) {
-        println!(
+        say!(
             "⚠️  legacy andro residue in {} — `andro autoclean --legacy --yes` removes it",
             dir.display()
         );

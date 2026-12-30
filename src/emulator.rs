@@ -238,16 +238,16 @@ pub fn avd_label(sysdir: &str, device: &str) -> String {
     format!("{image} on {device}")
 }
 
-/// The candidate package with the most recent `lastUpdateTime` in
-/// `adb shell dumpsys package packages` output.
+/// The package with the most recent `lastUpdateTime` in `adb shell dumpsys package
+/// packages` output.
 ///
 /// Reinstalling an app the emulator already has adds nothing to `pm list
 /// packages`, so the install/launch path has no new package to point at. This
-/// finds the one that was just written instead of guessing. `candidates` is the
-/// third-party package list; anything outside it is ignored. `lastUpdateTime`
-/// is `YYYY-MM-DD HH:MM:SS`, which compares correctly as a string. Two packages
-/// updated in the same second cannot be told apart: that gives none.
-pub fn most_recently_updated(dumpsys_packages: &str, candidates: &[String]) -> Option<String> {
+/// finds the one that was just written instead of guessing. System apps count: an
+/// apk can update one of them, and `pm list packages -3` does not show it.
+/// `lastUpdateTime` is `YYYY-MM-DD HH:MM:SS`, which compares correctly as a string.
+/// Two packages updated in the same second cannot be told apart: that gives none.
+pub fn most_recently_updated(dumpsys_packages: &str) -> Option<String> {
     let mut current: Option<&str> = None;
     let mut best: Option<(String, String)> = None;
     let mut tied = false;
@@ -257,7 +257,6 @@ pub fn most_recently_updated(dumpsys_packages: &str, candidates: &[String]) -> O
             current = rest.split(']').next();
         } else if let Some(value) = line.strip_prefix("lastUpdateTime=")
             && let Some(pkg) = current
-            && candidates.iter().any(|c| c == pkg)
         {
             let when = value.trim().to_string();
             match &best {
@@ -540,46 +539,37 @@ Packages:
 ";
 
     #[test]
-    fn most_recently_updated_picks_the_latest_candidate() {
-        let candidates = vec!["com.old.app".to_string(), "com.fresh.app".to_string()];
+    fn most_recently_updated_picks_the_latest_system_apps_included() {
         assert_eq!(
-            most_recently_updated(DUMPSYS, &candidates),
+            most_recently_updated(DUMPSYS),
+            Some("com.android.settings".to_string())
+        );
+        let older = DUMPSYS.replace("2026-09-04 18:00:00", "2009-01-01 00:00:00");
+        assert_eq!(
+            most_recently_updated(&older),
             Some("com.fresh.app".to_string())
         );
     }
 
     #[test]
-    fn most_recently_updated_ignores_packages_outside_candidates() {
-        // com.android.settings has the newest timestamp but is not third-party.
-        let candidates = vec!["com.old.app".to_string()];
+    fn most_recently_updated_does_not_choose_between_equal_times() {
+        let same = DUMPSYS.replace("2026-09-04 17:59:12", "2026-09-04 18:00:00");
+        assert_eq!(most_recently_updated(&same), None);
+        // A later one still counts, and a package listed twice is one package.
+        let later = same.replace(
+            "2026-02-02 10:00:00\n  Package",
+            "2026-09-05 08:00:00\n  Package",
+        );
         assert_eq!(
-            most_recently_updated(DUMPSYS, &candidates),
+            most_recently_updated(&format!("{later}{later}")),
             Some("com.old.app".to_string())
         );
     }
 
     #[test]
-    fn most_recently_updated_does_not_choose_between_equal_times() {
-        let same = DUMPSYS.replace("2026-02-02 10:00:00", "2026-09-04 17:59:12");
-        let candidates = vec!["com.old.app".to_string(), "com.fresh.app".to_string()];
-        assert_eq!(most_recently_updated(&same, &candidates), None);
-        // A later one still counts, and a package listed twice is one package.
-        let later = same.replace("2026-09-04 18:00:00", "2026-09-05 08:00:00");
-        let with_settings = [candidates, vec!["com.android.settings".to_string()]].concat();
-        assert_eq!(
-            most_recently_updated(&format!("{later}{later}"), &with_settings),
-            Some("com.android.settings".to_string())
-        );
-    }
-
-    #[test]
-    fn most_recently_updated_none_without_a_match() {
-        assert_eq!(most_recently_updated("", &["com.a".to_string()]), None);
-        assert_eq!(most_recently_updated(DUMPSYS, &[]), None);
-        assert_eq!(
-            most_recently_updated(DUMPSYS, &["com.absent.app".to_string()]),
-            None
-        );
+    fn most_recently_updated_none_without_a_package() {
+        assert_eq!(most_recently_updated(""), None);
+        assert_eq!(most_recently_updated("Packages:\n"), None);
     }
 
     #[test]

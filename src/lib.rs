@@ -10,5 +10,6 @@
 pub mod commands;
 pub mod config;
 pub mod emulator;
+pub mod output;
 pub mod provision;
 pub mod sdk;

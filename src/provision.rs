@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
@@ -13,6 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::Config;
 use crate::emulator::{self, Device};
+use crate::output::note;
 use crate::sdk::{self, Profile, Sdk};
 
 const CMDLINE_TOOLS_URL_DEFAULT: &str =
@@ -62,7 +64,7 @@ pub fn ensure_jdk(sdk: &Sdk, arch: &str) -> Result<()> {
     }
     fs::create_dir_all(sdk.tmp_dir())?;
     let tar = sdk.tmp_dir().join("jdk.tar.gz");
-    eprintln!("⬇️  downloading JDK 17…");
+    note!("⬇️  downloading JDK 17…");
     download(&sdk::jdk_url(arch), &tar)?;
     // Unpacked aside: cut half way (a full disk, Ctrl-C), it would hold a `java`
     // that passes for the whole JDK on the next run.
@@ -92,7 +94,7 @@ pub fn ensure_bundletool(sdk: &Sdk) -> Result<()> {
         return Ok(());
     }
     fs::create_dir_all(sdk.home())?;
-    eprintln!("⬇️  downloading bundletool…");
+    note!("⬇️  downloading bundletool…");
     download(&sdk::bundletool_url(), &sdk.bundletool_jar())
 }
 
@@ -102,7 +104,7 @@ pub fn ensure_sdk(sdk: &Sdk, image: &str) -> Result<()> {
         return Ok(());
     }
     if !sdk.sdkmanager().exists() {
-        eprintln!("⬇️  downloading Android command-line tools…");
+        note!("⬇️  downloading Android command-line tools…");
         fs::create_dir_all(sdk.tmp_dir())?;
         let zip = sdk.tmp_dir().join("cmdline-tools.zip");
         let url = std::env::var("ANDRO_CMDLINE_TOOLS_URL")
@@ -123,7 +125,7 @@ pub fn ensure_sdk(sdk: &Sdk, image: &str) -> Result<()> {
         let _ = fs::remove_file(&zip);
     }
     accept_licenses(sdk);
-    eprintln!("⬇️  installing platform-tools, emulator and system image (can take a while)…");
+    note!("⬇️  installing platform-tools, emulator and system image (can take a while)…");
     let mut c = sdk.command(&sdk.sdkmanager());
     c.arg(format!("--sdk_root={}", sdk.sdk_root().display()))
         .arg("platform-tools")
@@ -162,7 +164,7 @@ pub fn ensure_avd(sdk: &Sdk, cfg: &Config) -> Result<()> {
     let avd = AvdFiles::new(sdk, name);
     if avd.is_aside() {
         require_stopped(sdk)?;
-        eprintln!("♻️  putting back AVD '{name}', its replacement was interrupted");
+        note!("♻️  putting back AVD '{name}', its replacement was interrupted");
         avd.put_back()?;
     }
     if avd.ini.exists() {
@@ -179,9 +181,10 @@ pub fn ensure_avd(sdk: &Sdk, cfg: &Config) -> Result<()> {
                  run `andro stop` first so it can be recreated"
             )
         })?;
-        eprintln!("♻️  recreating AVD '{name}' ({had} → {want}), its apps and data go with it…");
+        note!("♻️  recreating AVD '{name}' ({had} → {want}), its apps and data go with it…");
         return replace_avd(sdk, cfg, &avd);
     }
+    avd.drop_half_made(sdk)?;
     create_avd(sdk, cfg)
 }
 
@@ -225,6 +228,24 @@ impl AvdFiles {
 
     fn is_aside(&self) -> bool {
         fs::symlink_metadata(&self.old_dir).is_ok() || fs::symlink_metadata(&self.old_ini).is_ok()
+    }
+
+    /// Remove what a first creation left when it was cut before its `.ini`: avdmanager
+    /// refuses a directory that is in the way. One that was booted holds data, so it
+    /// stays, for the user to decide.
+    fn drop_half_made(&self, sdk: &Sdk) -> Result<()> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Ok(());
+        };
+        let booted = entries.flatten().any(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("userdata-qemu.img") || name.starts_with("hardware-qemu.ini")
+        });
+        if booted || !sdk.owns(&self.dir) {
+            return Ok(());
+        }
+        remove_entry(&self.dir)
     }
 
     /// The `.ini` goes first: a lone `.ini.previous` then always means that the
@@ -282,7 +303,7 @@ pub fn remove_entry(path: &Path) -> Result<()> {
 
 fn create_avd(sdk: &Sdk, cfg: &Config) -> Result<()> {
     fs::create_dir_all(sdk.avd_home())?;
-    eprintln!("🛠  creating AVD '{}'…", cfg.profile.avd_name());
+    note!("🛠  creating AVD '{}'…", cfg.profile.avd_name());
     let mut child = sdk
         .command(&sdk.avdmanager())
         .args([
@@ -546,10 +567,11 @@ pub fn boot(sdk: &Sdk, cfg: &Config) -> Result<Sdk> {
     if state == EmulatorState::Stopped {
         clear_stale_locks(sdk, cfg);
         enable_hw_keyboard(sdk, cfg);
-        eprintln!("🚀 booting emulator ({})…", cfg.profile.avd_name());
+        note!("🚀 booting emulator ({})…", cfg.profile.avd_name());
         let log = sdk.home().join("emulator.log");
         let mut c = sdk.command(&sdk.emulator_bin());
-        c.args(boot_args(cfg)).stdin(Stdio::null());
+        // In a group of its own: Ctrl-C on what a script runs next must not reach it.
+        c.args(boot_args(cfg)).stdin(Stdio::null()).process_group(0);
         if let Ok(f) = fs::File::create(&log)
             && let Ok(f2) = f.try_clone()
         {
@@ -559,7 +581,10 @@ pub fn boot(sdk: &Sdk, cfg: &Config) -> Result<Sdk> {
         // emulator log) instead of polling a dead process until BOOT_TIMEOUT.
         child = Some(c.spawn().context("failed to launch emulator")?);
     }
-    wait_ready_with(sdk, BOOT_TIMEOUT, false, child.as_mut())
+    let ready = wait_ready_with(sdk, BOOT_TIMEOUT, false, child.as_mut())?;
+    // One that was still starting could not tell its name before.
+    check_running_profile(&ready, cfg)?;
+    Ok(ready)
 }
 
 /// Emulator launch flags. Cold boot by default (`-no-snapshot`) to keep a clean
@@ -653,7 +678,7 @@ fn wait_ready_with(
         if let Some(device) = device
             && is_booted(&device)
         {
-            eprintln!("✅ {} booted", name(&device));
+            note!("✅ {} booted", name(&device));
             if !boot_only {
                 wait_for_package_manager(&device, start, timeout)?;
             }
