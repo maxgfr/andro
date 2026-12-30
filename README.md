@@ -74,7 +74,8 @@ andro completions <shell>  # print a bash/zsh/fish completion script
 
 `<target>` for `run`/`install` is a single `.apk`, a **directory of split APKs**
 (installed with `install-multiple`), a **`.xapk` / `.apks` / `.apkm` bundle**
-(unzipped, then installed), or an **`.aab`** (Android App Bundle — bundletool builds
+(unzipped, then installed; from an `.apks` that bundletool built, only the splits
+matching the device), or an **`.aab`** (Android App Bundle — bundletool builds
 the splits matching the emulator, then they're installed). Apps install with
 permissions pre-granted (`adb -g`).
 
@@ -140,6 +141,9 @@ no_window = false
 cores    = 6
 memory   = 4096
 ```
+
+A value that cannot be read (`api = android-34`) is an error, not a default.
+`playstore` is about phones and is ignored with `--tv`.
 
 ### Shell completions
 

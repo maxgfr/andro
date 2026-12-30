@@ -3,7 +3,10 @@
 //! Effective values come from CLI flags, then `ANDRO_*` env, then defaults.
 //! The home directory (`~/.andro`) holds the self-contained JDK + SDK + AVDs.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
 
 use crate::sdk::{self, Profile};
 
@@ -88,8 +91,10 @@ pub struct FileDefaults {
 }
 
 /// Parse a simple `key = value` config (with `#` comments, also after a value,
-/// and optional quotes).
-pub fn parse_config(text: &str) -> FileDefaults {
+/// and optional quotes). A key without a value is no choice. A value that cannot be
+/// read is an error: with the default in its place, `up` would replace the AVD that
+/// was meant.
+pub fn parse_config(text: &str) -> Result<FileDefaults> {
     let mut d = FileDefaults::default();
     for line in text.lines() {
         let line = line.trim();
@@ -99,20 +104,36 @@ pub fn parse_config(text: &str) -> FileDefaults {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        let v = config_scalar(v);
-        match k.trim() {
-            "api" => d.api = v.parse().ok(),
+        let (k, v) = (k.trim(), config_scalar(v));
+        if v.is_empty() {
+            continue;
+        }
+        match k {
+            "api" => d.api = Some(number(k, v)?),
             "profile" => d.profile = Some(v.to_string()),
             "device" => d.device = Some(v.to_string()),
-            "playstore" => d.playstore = parse_bool(v),
-            "snapshot" | "fast" => d.snapshot = parse_bool(v),
-            "no_window" | "no-window" => d.no_window = parse_bool(v),
-            "cores" => d.cores = v.parse().ok(),
-            "memory" => d.memory = v.parse().ok(),
+            "playstore" => d.playstore = Some(switch(k, v)?),
+            "snapshot" | "fast" => d.snapshot = Some(switch(k, v)?),
+            "no_window" | "no-window" => d.no_window = Some(switch(k, v)?),
+            "cores" => d.cores = Some(number(k, v)?),
+            "memory" => d.memory = Some(number(k, v)?),
             _ => {}
         }
     }
-    d
+    Ok(d)
+}
+
+fn number(key: &str, v: &str) -> Result<u32> {
+    v.parse()
+        .with_context(|| format!("{key} is '{v}' (expected a number)"))
+}
+
+fn switch(key: &str, v: &str) -> Result<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => bail!("{key} is '{v}' (expected true or false)"),
+    }
 }
 
 /// The value of a `key = value` line without its quotes or trailing comment. A
@@ -132,19 +153,15 @@ fn config_scalar(raw: &str) -> &str {
         .trim()
 }
 
-fn parse_bool(v: &str) -> Option<bool> {
-    match v.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Some(true),
-        "false" | "0" | "no" | "off" => Some(false),
-        _ => None,
+/// Load `<home>/config.toml`. Without one, nothing is set.
+pub fn load_config(home: &Path) -> Result<FileDefaults> {
+    let path = home.join("config.toml");
+    let absent = [ErrorKind::NotFound, ErrorKind::NotADirectory];
+    match std::fs::read_to_string(&path) {
+        Err(e) if absent.contains(&e.kind()) => Ok(FileDefaults::default()),
+        text => text.map_err(Into::into).and_then(|t| parse_config(&t)),
     }
-}
-
-/// Load `<home>/config.toml` if present; missing/invalid file → all defaults.
-pub fn load_config(home: &Path) -> FileDefaults {
-    std::fs::read_to_string(home.join("config.toml"))
-        .map(|t| parse_config(&t))
-        .unwrap_or_default()
+    .with_context(|| format!("cannot use {}", path.display()))
 }
 
 /// Default home: `$ANDRO_HOME` or `~/.andro`.
@@ -219,7 +236,7 @@ mod tests {
             memory = 4096\n\
             \n\
             bogus line with no equals\n";
-        let d = parse_config(text);
+        let d = parse_config(text).unwrap();
         assert_eq!(d.api, Some(34));
         assert_eq!(d.profile.as_deref(), Some("tv"));
         assert_eq!(d.device.as_deref(), Some("pixel_7"));
@@ -236,7 +253,8 @@ mod tests {
             "profile  = \"tv\"      # phone | tv\napi = 34 # Android 14\n\
              snapshot = false     # = --snapshot/--fast\ndevice = \"a#b\" # c\n\
              cores = 6# four is enough\n",
-        );
+        )
+        .unwrap();
         assert_eq!(d.profile.as_deref(), Some("tv"));
         assert_eq!(d.api, Some(34));
         assert_eq!(d.snapshot, Some(false));
@@ -246,8 +264,9 @@ mod tests {
 
     #[test]
     fn parse_config_empty_is_all_none() {
-        assert_eq!(parse_config(""), FileDefaults::default());
-        assert_eq!(parse_config("# only a comment\n"), FileDefaults::default());
+        for text in ["", "# only a comment\n", "api =\ndevice = \"\"\n"] {
+            assert_eq!(parse_config(text).unwrap(), FileDefaults::default());
+        }
     }
 
     #[test]

@@ -2,11 +2,12 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{CommandFactory, Parser, Subcommand};
 
 use andro::commands::{self, AutocleanOpts};
 use andro::config::{self, BootOptions, Config, DEFAULT_API, default_home};
+use andro::output::print_all;
 use andro::sdk::Profile;
 
 #[derive(Parser)]
@@ -232,8 +233,10 @@ enum Command {
 }
 
 fn build_config(cli: &Cli) -> Result<Config> {
-    let home = cli.home.clone().unwrap_or_else(default_home);
-    let file = config::load_config(&home);
+    // The tools write this path in their own files and run from other directories.
+    let home = std::path::absolute(cli.home.clone().unwrap_or_else(default_home))
+        .context("--home is not a usable path")?;
+    let file = config::load_config(&home)?;
     // Precedence everywhere: CLI flag > ANDRO_* env > config file > built-in.
     // A value that is not a level must not fall back to the default one: `up` would
     // replace the AVD of the level that was meant.
@@ -254,10 +257,11 @@ fn build_config(cli: &Cli) -> Result<Config> {
     } else {
         Profile::Phone
     };
-    let playstore = cli.playstore || file.playstore.unwrap_or(false);
-    if playstore && profile == Profile::Tv {
+    if cli.playstore && profile == Profile::Tv {
         bail!("--playstore is not available for the TV profile (no Play Store TV image)");
     }
+    // In the file it is a default for phones, which must not forbid `--tv`.
+    let playstore = profile == Profile::Phone && (cli.playstore || file.playstore.unwrap_or(false));
     let boot = BootOptions {
         snapshot: cli.snapshot || file.snapshot.unwrap_or(false),
         no_window: cli.no_window || file.no_window.unwrap_or(false),
@@ -287,8 +291,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     // Completions need no config or emulator — handle before anything else.
     if let Command::Completions { shell } = &cli.command {
-        clap_complete::generate(*shell, &mut Cli::command(), "andro", &mut std::io::stdout());
-        return Ok(());
+        let mut script = Vec::new();
+        clap_complete::generate(*shell, &mut Cli::command(), "andro", &mut script);
+        return print_all(&script);
     }
     if cli.serial.is_some() && matches!(cli.command, Command::Autoclean { .. }) {
         bail!("autoclean works on the files in andro's home, not on a device — drop --serial");

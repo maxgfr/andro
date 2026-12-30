@@ -1234,3 +1234,331 @@ fn autoclean_takes_no_device() {
     assert!(out.status.success(), "{}", text(&out));
     assert!(!data.exists());
 }
+
+// ---- the right app on the right device -------------------------------------------
+
+/// The emulator was still starting when it was asked for its name: `run` waited for
+/// it and installed the phone app on the TV.
+#[test]
+fn an_emulator_that_was_still_starting_must_fit_the_profile() {
+    let b = Sandbox::new("late-profile");
+    b.file("app.apk");
+    b.fleet(&[(EMU, "offline")]);
+    b.provisioned("exit 0");
+    b.avd("pixel");
+    fs::write(b.root.join("avd-name"), "error: closed\n").unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(500));
+            fs::write(b.root.join("avd-name"), "andro-tv\nOK\n").unwrap();
+            fs::write(b.root.join("booted"), "").unwrap();
+        });
+        // Not booted before that.
+        let adb = b.home().join("sdk/platform-tools/adb");
+        let script = fs::read_to_string(&adb).unwrap().replace(
+            "sys.boot_completed') echo 1;;",
+            "sys.boot_completed') [ ! -e booted ] || echo 1;;",
+        );
+        fs::write(&adb, script).unwrap();
+        let out = b.andro(&["install", "app.apk"]);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        assert!(text(&out).contains("andro-tv"), "{}", text(&out));
+    });
+    assert!(!b.calls().iter().any(|c| c.contains("|install ")));
+}
+
+/// An update of a system app is not in the third-party list: another app was
+/// reported as installed, and launched.
+#[test]
+fn an_update_of_a_system_app_is_not_taken_for_another_app() {
+    let b = Sandbox::new("system-app");
+    b.file("chrome.apk");
+    b.provisioned("exit 0");
+    b.avd("pixel");
+    b.adb(&format!(
+        "{ONLINE} {BOOTED} 'shell pm list packages -3') echo package:com.other;; \
+         'shell pm list packages') echo package:com.other; echo package:com.android.chrome;; \
+         'shell dumpsys package packages') printf 'Package [com.other] (1):\\n\
+         lastUpdateTime=2026-01-01 00:00:00\\nPackage [com.android.chrome] (2):\\n\
+         lastUpdateTime=2026-12-01 00:00:00\\nHidden system packages:\\n\
+         Package [com.android.chrome] (3):\\nlastUpdateTime=2009-01-01 00:00:00\\n';; \
+         *resolve-activity*com.other*) echo com.other/.Main;; \
+         *resolve-activity*com.android.chrome*) echo com.android.chrome/.Main;;"
+    ));
+    let out = b.andro(&["run", "chrome.apk"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains("com.android.chrome launched"),
+        "{}",
+        text(&out)
+    );
+}
+
+/// A debug build with LeakCanary has two icons: Android then answers with its
+/// "choose an app" screen instead of an activity of the package.
+#[test]
+fn an_app_with_two_launcher_icons_is_launched() {
+    let b = Sandbox::new("two-icons");
+    b.adb(&format!(
+        "{ONLINE} {BOOTED} *resolve-activity*) \
+         echo android/com.android.internal.app.ResolverActivity;; \
+         *query-activities*category.LAUNCHER*) printf '2 activities found:\\n  Activity #0:\\n\
+         \\x20   priority=0 match=0x108000\\n    com.x/.Main\\n  Activity #1:\\n    com.x/leak.Icon\\n';;"
+    ).replace("\\x20", " "));
+    b.provisioned("exit 0");
+    b.avd("pixel");
+    let out = b.andro(&["launch", "com.x"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let calls = fs::read_to_string(b.root.join("adb-calls")).unwrap();
+    assert!(calls.contains("am start -n 'com.x/.Main'"), "{calls}");
+
+    // When Android refuses to start it, its reason is the one to give.
+    b.adb(&format!(
+        "{ONLINE} {BOOTED} *resolve-activity*) echo com.x/.Main;; \
+         *'am start'*) echo 'Error: Activity not exported';;"
+    ));
+    let out = b.andro(&["launch", "com.x"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("not exported"), "{}", text(&out));
+}
+
+/// The `.apks` that bundletool builds holds the splits of every device: adb refuses
+/// them all together, bundletool picks the right ones.
+#[test]
+fn a_bundletool_archive_is_reduced_to_the_splits_of_the_device() {
+    let b = Sandbox::new("apks-set");
+    b.fleet(&[(EMU, "device")]);
+    b.file("home/bundletool.jar");
+    b.tool(
+        "jdk/Contents/Home/bin/java",
+        r#"[ "$3" != extract-apks ] || for a; do case "$a" in --output-dir=*) : > "${a#*=}/matched.apk";; esac; done"#,
+    );
+    for f in ["toc.pb", "splits/base-xxhdpi.apk", "splits/base-hdpi.apk"] {
+        b.file(&format!("set/{f}"));
+    }
+    let zip = |out: &str, files: &[&str]| {
+        let made = Command::new("zip")
+            .args(["-q", "-r", out])
+            .args(files)
+            .current_dir(b.root.join("set"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+    };
+    zip("../set.apks", &["toc.pb", "splits"]);
+    zip("../plain.apks", &["splits"]);
+
+    let installed = |target: &str| {
+        let out = b.andro(&["-s", EMU, "install", target]);
+        assert!(out.status.success(), "{}", text(&out));
+        b.calls()
+            .into_iter()
+            .find(|c| c.contains("|install"))
+            .unwrap()
+    };
+    let call = installed("set.apks");
+    assert!(call.contains("matched.apk"), "{call}");
+    assert!(!call.contains("hdpi"), "{call}");
+    // Other tools make `.apks` too, with the splits of one device.
+    let call = installed("plain.apks");
+    assert!(
+        call.contains("xxhdpi") && call.contains("base-hdpi"),
+        "{call}"
+    );
+    let left: Vec<_> = fs::read_dir(b.home().join("tmp")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+// ---- the user's environment --------------------------------------------------------
+
+/// Ctrl-C on whatever a script runs next reached the emulator that it had booted.
+#[test]
+fn the_emulator_is_not_in_the_process_group_of_the_caller() {
+    let b = Sandbox::new("group");
+    b.adb(&format!("'emu avd name') exit 1;; {ONCE_STARTED} {BOOTED}"));
+    b.provisioned("exit 0");
+    b.avd("pixel");
+    b.tool(
+        "sdk/emulator/emulator",
+        "echo $$ $(ps -o pgid= -p $$) > group; : > started",
+    );
+    let out = b.andro(&["up"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let group = fs::read_to_string(b.root.join("group")).unwrap();
+    let (pid, pgid) = group.trim().split_once(' ').unwrap();
+    assert_eq!(pid, pgid);
+}
+
+/// These two lead adb to another server than andro's, whatever its port is: `clean`
+/// would then stop that one.
+#[test]
+fn another_adb_server_named_in_the_environment_is_not_used() {
+    let b = Sandbox::new("adb-env");
+    b.adb(
+        "devices) echo 'List of devices attached'; \
+         echo \"[$ADB_SERVER_SOCKET$ANDROID_ADB_SERVER_ADDRESS]\" > server;;",
+    );
+    let out = Command::new(BIN)
+        .arg("--home")
+        .arg(b.home())
+        .arg("status")
+        .env("ADB_SERVER_SOCKET", "tcp:5037")
+        .env("ANDROID_ADB_SERVER_ADDRESS", "10.0.0.1")
+        .env_remove("ANDROID_SERIAL")
+        .current_dir(&b.root)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    assert_eq!(
+        fs::read_to_string(b.root.join("server")).unwrap().trim(),
+        "[]"
+    );
+}
+
+/// `andro list | head -1` ended with a panic, an abort in the released binary.
+#[test]
+fn a_reader_that_leaves_early_is_not_a_crash() {
+    let b = Sandbox::new("pipe");
+    b.adb(
+        "devices) printf 'List of devices attached\\nemulator-5554\\tdevice\\n';; \
+         'shell pm list packages'*|'logcat -d') i=0; while [ $i -lt 9000 ]; do \
+         echo package:com.example.number$i; i=$((i+1)); done;;",
+    );
+    for args in [
+        "list",
+        "list --json",
+        "logcat --dump",
+        "completions zsh",
+        "doctor",
+    ] {
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "{{ '{BIN}' --home home {args}; echo \"code $?\" >&2; }} | true"
+            ))
+            .env("HOME", b.root.join("user"))
+            .env_remove("ANDROID_SERIAL")
+            .current_dir(&b.root)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err.trim(), "code 0", "{args}");
+    }
+}
+
+// ---- the andro home and its settings -----------------------------------------------
+
+/// With a relative `--home`, or one behind a link, the path in an AVD's config did
+/// not look like one of andro's images: the image in use was pruned.
+#[test]
+fn an_image_in_use_is_kept_however_the_home_is_written() {
+    let b = Sandbox::new("images-relative");
+    b.adb(NONE_ATTACHED);
+    let img = b.file(&format!("home/sdk/{}/system.img", image()));
+    b.avd("pixel");
+    let absolute = b.home().join("sdk").join(image());
+    fs::write(
+        b.home().join("avd/andro.avd/config.ini"),
+        format!("image.sysdir.1={}/\n", absolute.display()),
+    )
+    .unwrap();
+    symlink(b.home(), b.root.join("link")).unwrap();
+    for home in ["home", "./home/", "link"] {
+        let out = Command::new(BIN)
+            .args(["--home", home, "autoclean", "--images", "--yes"])
+            .env("HOME", b.root.join("user"))
+            .current_dir(&b.root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{home}: {}", text(&out));
+        assert!(img.exists(), "{home}: in use");
+    }
+}
+
+/// The tools write the home in their files and run from other directories.
+#[test]
+fn a_relative_home_is_made_absolute() {
+    let b = Sandbox::new("relative");
+    let out = Command::new(BIN)
+        .args(["--home", "home", "doctor"])
+        .env("HOME", b.root.join("user"))
+        .current_dir(&b.root)
+        .output()
+        .unwrap();
+    let shown = text(&out);
+    let home = shown.lines().find_map(|l| l.strip_prefix("home:")).unwrap();
+    assert!(Path::new(home.trim()).is_absolute(), "{shown}");
+}
+
+/// Like an `ANDRO_API` that is not a number: the default took its place, and `up`
+/// replaced the AVD that was meant.
+#[test]
+fn a_setting_that_cannot_be_read_is_refused() {
+    let b = Sandbox::new("settings");
+    let config = b.home().join("config.toml");
+    for (line, word) in [
+        ("api = android-34", "android-34"),
+        ("playstore = ture", "ture"),
+        ("snapshot = 2", "snapshot"),
+        ("cores = many", "many"),
+        ("memory = 4GB", "4GB"),
+    ] {
+        fs::write(&config, format!("# mine\n{line}\n")).unwrap();
+        let out = b.andro(&["doctor"]);
+        assert_eq!(out.status.code(), Some(1), "{line}: {}", text(&out));
+        for w in [word, "config.toml"] {
+            assert!(text(&out).contains(w), "{line}: {}", text(&out));
+        }
+    }
+    // Nothing after the `=` is no choice, as for the variable.
+    fs::write(&config, "api =\ndevice = \"\"\n").unwrap();
+    let out = b.andro(&["doctor"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("android-36;"), "{}", text(&out));
+    assert!(text(&out).contains("device: pixel"), "{}", text(&out));
+    // Text in another encoding is not an absent file.
+    fs::write(&config, b"device = \"\xff\"\napi = 34\n").unwrap();
+    let out = b.andro(&["doctor"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+}
+
+/// `playstore = true` in the file is about phones: it made `--tv` impossible.
+#[test]
+fn a_play_store_default_does_not_forbid_the_tv() {
+    let b = Sandbox::new("playstore-tv");
+    fs::write(b.home().join("config.toml"), "playstore = true\n").unwrap();
+    let out = b.andro(&["--tv", "doctor"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains(";android-tv;"), "{}", text(&out));
+    let out = b.andro(&["doctor"]);
+    assert!(text(&out).contains("google_apis_playstore"));
+}
+
+#[test]
+fn pull_does_not_bring_a_removed_home_back() {
+    let b = Sandbox::new("pull-gone");
+    fs::remove_dir_all(b.home()).unwrap();
+    let out = b.andro(&["pull", "/sdcard/x"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(!b.home().exists());
+}
+
+/// Cut before its `.ini` was written, the first AVD stayed in the way of the next
+/// ones. One that was used is kept: it holds data.
+#[test]
+fn a_first_avd_cut_half_way_is_made_again() {
+    let b = Sandbox::new("avd-cut");
+    b.adb(&format!("'emu avd name') exit 1;; {ONCE_STARTED} {BOOTED}"));
+    b.provisioned(AVDMANAGER);
+    b.file("home/avd/andro.avd/userdata.img");
+    let out = b.andro(&["up"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(b.home().join("avd/andro.avd/config.ini").exists());
+
+    let _ = fs::remove_file(b.root.join("started"));
+    fs::remove_file(b.home().join("avd/andro.ini")).unwrap();
+    let data = b.file("home/avd/andro.avd/userdata-qemu.img.qcow2");
+    let out = b.andro(&["up"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(data.exists());
+}
