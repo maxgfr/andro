@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
 
+# A new push to a pull request makes the run of the previous one useless.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -13,10 +18,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -31,7 +36,7 @@ jobs:
   clippy:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -40,7 +45,7 @@ jobs:
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -49,17 +54,21 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install cargo-audit
         run: cargo install cargo-audit
       - name: Audit dependencies
         run: cargo audit
 
+  # On Intel: the arm64 pool (`macos-latest`) keeps jobs waiting for 30 minutes to
+  # 3 hours, and often cancels them ("not acquired by Runner") before they start.
   macos:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
       - name: Build
         run: cargo build --release
       - name: Unit tests
@@ -69,3 +78,9 @@ jobs:
           ./target/release/andro --help
           ./target/release/andro doctor
           ./target/release/andro --tv --api 34 doctor
+      # As the release does it. Apple Silicon kills a binary without a valid signature.
+      - name: Build for Apple Silicon
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          lipo target/aarch64-apple-darwin/release/andro -verify_arch arm64
+          codesign --verify --strict --verbose target/aarch64-apple-darwin/release/andro

@@ -18,7 +18,7 @@ jobs:
       version: ${{ steps.semantic.outputs.new_release_version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -35,16 +35,19 @@ jobs:
   build:
     needs: release
     if: needs.release.outputs.published == 'true'
-    runs-on: macos-latest
+    # Intel builds both: see the `macos` job of ci.yml.
+    runs-on: macos-26-intel
     strategy:
       matrix:
         include:
           - target: aarch64-apple-darwin
             artifact: andro-macos-arm64
+            arch: arm64
           - target: x86_64-apple-darwin
             artifact: andro-macos-x64
+            arch: x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: v${{ needs.release.outputs.version }}
 
@@ -56,11 +59,16 @@ jobs:
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Check the architecture and the signature
+        run: |
+          lipo target/${{ matrix.target }}/release/andro -verify_arch ${{ matrix.arch }}
+          codesign --verify --strict --verbose target/${{ matrix.target }}/release/andro
+
       - name: Rename binary
         run: cp target/${{ matrix.target }}/release/andro ${{ matrix.artifact }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
@@ -70,10 +78,10 @@ jobs:
     if: needs.release.outputs.published == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
